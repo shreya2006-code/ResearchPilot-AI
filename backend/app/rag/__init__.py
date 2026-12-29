@@ -1,5 +1,6 @@
 """Retrieval-augmented generation (RAG) chunking, embedding, and retrieval primitives."""
 
+from app.rag.bm25_retriever import BM25Retriever, tokenize_scientific_text
 from app.rag.chunker import (
     ChunkPageSpan,
     HuggingFaceTokenizer,
@@ -25,6 +26,7 @@ from app.rag.retrieval_types import (
 from app.rag.rrf import DEFAULT_RRF_K, reciprocal_rank_fusion
 
 __all__ = [
+    "BM25Retriever",
     "ChunkPageSpan",
     "DEFAULT_RRF_K",
     "EmbeddingGenerationError",
@@ -42,5 +44,6 @@ __all__ = [
     "TokenAwareChunker",
     "TokenizerProtocol",
     "reciprocal_rank_fusion",
+    "tokenize_scientific_text",
     "validate_embedding_vectors",
 ]

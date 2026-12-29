@@ -26,6 +26,7 @@ from app.models import (
     DocumentPage,
     DocumentStatus,
 )
+from app.rag.bm25_retriever import BM25Retriever
 from app.rag.embeddings import SentenceTransformerEmbeddingProvider
 
 
@@ -163,3 +164,92 @@ def test_real_bge_small_embedding_dimensions_and_semantic_ordering() -> None:
     sim_relevant = sum(a * b for a, b in zip(query_vec, passage_vecs[0]))
     sim_irrelevant = sum(a * b for a, b in zip(query_vec, passage_vecs[1]))
     assert sim_relevant > sim_irrelevant
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    os.getenv("RUN_PGVECTOR_INTEGRATION_TESTS") != "1",
+    reason="Set RUN_PGVECTOR_INTEGRATION_TESTS=1 to run live PostgreSQL BM25 tests.",
+)
+def test_postgresql_bm25_retriever_fingerprint_provenance_and_cascade_invalidation() -> None:
+    """Verify BM25Retriever end-to-end on live PostgreSQL inside a rolled-back transaction."""
+    from sqlalchemy import delete
+
+    settings = get_settings()
+    engine = create_database_engine(settings)
+
+    try:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                with Session(bind=connection) as session:
+                    token_a = uuid.uuid4().hex
+                    doc_a = Document(
+                        original_filename="pg_bm25_a.pdf",
+                        stored_filename=f"{token_a}.pdf",
+                        storage_path=f"data/uploads/{token_a}.pdf",
+                        file_size_bytes=1024,
+                        sha256_hash=token_a.ljust(64, "0")[:64],
+                        status=DocumentStatus.COMPLETED,
+                        page_count=2,
+                    )
+                    page_a1 = DocumentPage(
+                        page_number=1,
+                        extracted_text="FlashAttention-2 improves GPU occupancy.",
+                        char_count=40,
+                    )
+                    doc_a.pages.append(page_a1)
+                    session.add(doc_a)
+                    session.flush()
+
+                    chunk_a = DocumentChunk(
+                        document_id=doc_a.id,
+                        chunk_index=0,
+                        content="FlashAttention-2 improves GPU occupancy.",
+                        token_count=5,
+                        char_count=40,
+                        page_start=1,
+                        page_end=1,
+                    )
+                    chunk_a.page_spans.append(
+                        DocumentChunkPage(
+                            document_page_id=page_a1.id,
+                            page_number=1,
+                            char_start=0,
+                            char_end=40,
+                        )
+                    )
+                    session.add(chunk_a)
+                    session.flush()
+
+                    retriever = BM25Retriever()
+                    hits = retriever.search(
+                        session,
+                        "FlashAttention-2",
+                        top_k=5,
+                        document_ids=[doc_a.id],
+                    )
+                    assert len(hits) == 1
+                    assert hits[0].rank == 1
+                    assert hits[0].score > 0.0
+                    assert hits[0].chunk.original_filename == "pg_bm25_a.pdf"
+                    assert hits[0].chunk.page_spans[0].page_number == 1
+                    assert retriever.rebuild_count == 1
+
+                    # Deleting doc_a cascades and auto-refreshes BM25 snapshot
+                    session.execute(delete(Document).where(Document.id == doc_a.id))
+                    session.flush()
+                    assert (
+                        retriever.search(
+                            session,
+                            "FlashAttention-2",
+                            top_k=5,
+                            document_ids=[doc_a.id],
+                        )
+                        == []
+                    )
+                    assert retriever.rebuild_count == 2
+            finally:
+                transaction.rollback()
+    finally:
+        engine.dispose()
