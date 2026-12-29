@@ -80,6 +80,7 @@ def test_retrieval_settings_defaults() -> None:
         {"retrieval_candidate_multiplier": 0},
         {"retrieval_rrf_k": 0},
         {"retrieval_hnsw_ef_search": 0},
+        {"retrieval_hnsw_ef_search": 1001},
     ],
 )
 def test_retrieval_settings_validation_rejects_invalid_values(

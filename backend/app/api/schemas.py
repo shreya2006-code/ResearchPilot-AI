@@ -6,9 +6,10 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import DocumentStatus
+from app.rag.retrieval_types import RetrievalMode
 
 
 class DocumentUploadResponse(BaseModel):
@@ -38,8 +39,99 @@ class DocumentIndexResponse(BaseModel):
     reindexed: bool
 
 
+class RetrievalSearchRequest(BaseModel):
+    """Request payload for hybrid, semantic-only, or BM25-only chunk retrieval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., description="Natural language or keyword search query.")
+    top_k: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum number of ranked chunks to return (defaults to server config).",
+    )
+    document_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        description="Optional list of unique document UUIDs to scope the search.",
+    )
+    mode: RetrievalMode = Field(
+        default="hybrid",
+        description="Retrieval strategy: 'hybrid', 'semantic', or 'bm25'.",
+    )
+
+    @field_validator("query")
+    @classmethod
+    def _validate_query(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Search query must not be blank.")
+        if len(cleaned) > 2000:
+            raise ValueError("Search query must not exceed 2000 characters.")
+        return cleaned
+
+    @field_validator("top_k", mode="before")
+    @classmethod
+    def _reject_boolean_top_k(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("top_k must be a positive integer.")
+        return value
+
+    @field_validator("document_ids")
+    @classmethod
+    def _validate_document_ids(
+        cls,
+        value: list[uuid.UUID] | None,
+    ) -> list[uuid.UUID] | None:
+        if value is None:
+            return None
+        if len(value) == 0:
+            raise ValueError("document_ids must not be an empty list.")
+        if len(set(value)) != len(value):
+            raise ValueError("document_ids must not contain duplicate UUIDs.")
+        return value
+
+
+class PageProvenanceResponse(BaseModel):
+    """Exact source PDF page span contributing to a retrieved chunk."""
+
+    document_page_id: uuid.UUID
+    page_number: int
+    char_start: int
+    char_end: int
+
+
+class RetrievalHitResponse(BaseModel):
+    """A single ranked retrieval result with provenance and retriever scores."""
+
+    rank: int
+    chunk_id: uuid.UUID
+    document_id: uuid.UUID
+    original_filename: str
+    chunk_index: int
+    content: str
+    token_count: int
+    page_start: int
+    page_end: int
+    page_spans: list[PageProvenanceResponse]
+    rrf_score: float
+    semantic_rank: int | None = None
+    semantic_score: float | None = None
+    bm25_rank: int | None = None
+    bm25_score: float | None = None
+
+
+class RetrievalSearchResponse(BaseModel):
+    """Structured search response returned by POST /api/v1/retrieval/search."""
+
+    query: str
+    mode: RetrievalMode
+    top_k: int
+    total_results: int
+    results: list[RetrievalHitResponse]
+
+
 class APIErrorResponse(BaseModel):
-    """Safe, structured error response for document API endpoints."""
+    """Safe, structured error response for API endpoints."""
 
     detail: str
     error_code: str

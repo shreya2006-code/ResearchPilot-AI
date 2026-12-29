@@ -1,17 +1,21 @@
-"""Process-wide, thread-safe lazy registry for shared tokenizer and embedding models.
+"""Process-wide, thread-safe lazy registry for shared tokenizer, embedder, and BM25 index.
 
 Ensures indexing and retrieval share a single lazy-initialized instance of
-``BAAI/bge-small-en-v1.5`` (and its fast tokenizer) per process instead of
-loading duplicate model weights into memory.
+``BAAI/bge-small-en-v1.5`` (and its fast tokenizer) plus a shared in-memory
+``BM25Retriever`` corpus cache per process.
 """
 
 from __future__ import annotations
 
 import threading
+from typing import TYPE_CHECKING
 
 from app.core.config import Settings, get_settings
 from app.rag.chunker import HuggingFaceTokenizer
 from app.rag.embeddings import SentenceTransformerEmbeddingProvider
+
+if TYPE_CHECKING:
+    from app.rag.bm25_retriever import BM25Retriever
 
 _registry_lock = threading.Lock()
 _tokenizers: dict[str, HuggingFaceTokenizer] = {}
@@ -19,6 +23,7 @@ _embedding_providers: dict[
     tuple[str, int, int, bool, str | None],
     SentenceTransformerEmbeddingProvider,
 ] = {}
+_bm25_retrievers: dict[tuple[float, float], BM25Retriever] = {}
 
 
 def get_shared_tokenizer(settings: Settings | None = None) -> HuggingFaceTokenizer:
@@ -69,8 +74,34 @@ def get_shared_embedding_provider(
         return cached
 
 
+def get_shared_bm25_retriever(*, k1: float = 1.5, b: float = 0.75) -> BM25Retriever:
+    """Return the process-shared BM25Retriever preserving its corpus cache across requests.
+
+    Does not touch or initialize the embedding model.
+    """
+    if isinstance(k1, bool):
+        raise ValueError("k1 must be a finite positive number, not bool.")
+    if isinstance(b, bool):
+        raise ValueError("b must be a finite number in [0.0, 1.0], not bool.")
+
+    key = (float(k1), float(b))
+    cached = _bm25_retrievers.get(key)
+    if cached is not None:
+        return cached
+
+    with _registry_lock:
+        cached = _bm25_retrievers.get(key)
+        if cached is None:
+            from app.rag.bm25_retriever import BM25Retriever
+
+            cached = BM25Retriever(k1=k1, b=b)
+            _bm25_retrievers[key] = cached
+        return cached
+
+
 def clear_model_registry() -> None:
-    """Clear cached tokenizer and embedding provider instances (for tests or shutdown)."""
+    """Clear all cached tokenizer, embedding provider, and BM25 retriever instances."""
     with _registry_lock:
         _tokenizers.clear()
         _embedding_providers.clear()
+        _bm25_retrievers.clear()

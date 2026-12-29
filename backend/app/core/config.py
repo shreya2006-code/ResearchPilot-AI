@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     retrieval_max_top_k: int = Field(default=50, ge=1)
     retrieval_candidate_multiplier: int = Field(default=3, ge=1)
     retrieval_rrf_k: int = Field(default=60, ge=1)
-    retrieval_hnsw_ef_search: int = Field(default=64, ge=1)
+    retrieval_hnsw_ef_search: int = Field(default=64, ge=1, le=1000)
 
     @model_validator(mode="after")
     def _validate_chunking_and_embedding_limits(self) -> Self:
