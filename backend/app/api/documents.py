@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from functools import lru_cache
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
@@ -17,11 +16,8 @@ from app.api.schemas import (
 )
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.rag.chunker import HuggingFaceTokenizer, TokenAwareChunker
-from app.rag.embeddings import (
-    EmbeddingGenerationError,
-    SentenceTransformerEmbeddingProvider,
-)
+from app.rag.chunker import TokenAwareChunker
+from app.rag.embeddings import EmbeddingGenerationError
 from app.services.document_indexing import DocumentIndexingService
 from app.services.document_ingestion import DocumentIngestionService
 from app.services.exceptions import (
@@ -36,32 +32,14 @@ from app.services.exceptions import (
     PDFExtractionError,
     StorageError,
 )
+from app.services.model_registry import (
+    get_shared_embedding_provider,
+    get_shared_tokenizer,
+)
 from app.services.pdf_extractor import PyMuPDFExtractor
 from app.services.storage import PDFStorageService
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
-
-
-@lru_cache(maxsize=2)
-def _get_cached_tokenizer(model_name: str) -> HuggingFaceTokenizer:
-    return HuggingFaceTokenizer(model_name)
-
-
-@lru_cache(maxsize=2)
-def _get_cached_embedding_provider(
-    model_name: str,
-    dimension: int,
-    batch_size: int,
-    normalize: bool,
-    device: str | None,
-) -> SentenceTransformerEmbeddingProvider:
-    return SentenceTransformerEmbeddingProvider(
-        model_name=model_name,
-        dimension=dimension,
-        batch_size=batch_size,
-        normalize_embeddings=normalize,
-        device=device,
-    )
 
 
 def get_document_ingestion_service(
@@ -80,21 +58,15 @@ def get_document_ingestion_service(
 def get_document_indexing_service(
     settings: Settings = Depends(get_settings),
 ) -> DocumentIndexingService:
-    """Build a DocumentIndexingService backed by lazy, cached tokenizer and embedder."""
-    tokenizer = _get_cached_tokenizer(settings.embedding_model_name)
+    """Build a DocumentIndexingService backed by the process-shared tokenizer and embedder."""
+    tokenizer = get_shared_tokenizer(settings)
     chunker = TokenAwareChunker(
         tokenizer,
         target_tokens=settings.chunk_target_tokens,
         max_tokens=settings.chunk_max_tokens,
         overlap_tokens=settings.chunk_overlap_tokens,
     )
-    embedding_provider = _get_cached_embedding_provider(
-        model_name=settings.embedding_model_name,
-        dimension=settings.embedding_dimension,
-        batch_size=settings.embedding_batch_size,
-        normalize=settings.embedding_normalize,
-        device=settings.embedding_device,
-    )
+    embedding_provider = get_shared_embedding_provider(settings)
     return DocumentIndexingService(
         chunker=chunker,
         embedding_provider=embedding_provider,

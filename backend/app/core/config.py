@@ -64,6 +64,13 @@ class Settings(BaseSettings):
     chunk_max_tokens: int = Field(default=450, ge=1)
     chunk_overlap_tokens: int = Field(default=64, ge=0)
 
+    # Hybrid retrieval settings
+    retrieval_default_top_k: int = Field(default=10, ge=1)
+    retrieval_max_top_k: int = Field(default=50, ge=1)
+    retrieval_candidate_multiplier: int = Field(default=3, ge=1)
+    retrieval_rrf_k: int = Field(default=60, ge=1)
+    retrieval_hnsw_ef_search: int = Field(default=64, ge=1)
+
     @model_validator(mode="after")
     def _validate_chunking_and_embedding_limits(self) -> Self:
         if self.chunk_overlap_tokens >= self.chunk_target_tokens:
@@ -77,6 +84,10 @@ class Settings(BaseSettings):
         if self.chunk_max_tokens > self.embedding_max_seq_length:
             raise ValueError(
                 "chunk_max_tokens must not exceed embedding_max_seq_length."
+            )
+        if self.retrieval_default_top_k > self.retrieval_max_top_k:
+            raise ValueError(
+                "retrieval_default_top_k must not exceed retrieval_max_top_k."
             )
         return self
 

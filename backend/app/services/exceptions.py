@@ -81,3 +81,11 @@ class DocumentNotReadyError(DocumentIngestionError):
 
 class DocumentIndexingError(DocumentIngestionError):
     """Raised when chunking, embedding, or persisting indexed chunks fails."""
+
+
+class RetrievalError(Exception):
+    """Base exception for safe, user-facing hybrid retrieval errors."""
+
+
+class InvalidQueryError(RetrievalError):
+    """Raised when a search query or retrieval filter parameter is empty or invalid."""

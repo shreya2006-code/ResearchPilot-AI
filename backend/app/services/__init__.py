@@ -14,9 +14,16 @@ from app.services.exceptions import (
     DuplicateDocumentError,
     FileTooLargeError,
     InvalidDocumentError,
+    InvalidQueryError,
     NoExtractableTextError,
     PDFExtractionError,
+    RetrievalError,
     StorageError,
+)
+from app.services.model_registry import (
+    clear_model_registry,
+    get_shared_embedding_provider,
+    get_shared_tokenizer,
 )
 from app.services.pdf_extractor import (
     ExtractedPage,
@@ -42,12 +49,17 @@ __all__ = [
     "ExtractedPage",
     "FileTooLargeError",
     "InvalidDocumentError",
+    "InvalidQueryError",
     "NoExtractableTextError",
     "PDFExtractionError",
     "PDFExtractionResult",
     "PDFStorageService",
     "PyMuPDFExtractor",
+    "RetrievalError",
     "StorageError",
     "StoredFile",
+    "clear_model_registry",
+    "get_shared_embedding_provider",
+    "get_shared_tokenizer",
     "sanitize_original_filename",
 ]
