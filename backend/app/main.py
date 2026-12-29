@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.documents import router as documents_router
 from app.api.health import router as health_router
 from app.core.config import get_settings
 from app.core.database import dispose_engine
@@ -29,6 +30,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     application.include_router(health_router)
+    application.include_router(documents_router)
     return application
 
 

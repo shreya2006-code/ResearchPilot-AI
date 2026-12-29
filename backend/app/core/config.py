@@ -47,6 +47,18 @@ class Settings(BaseSettings):
     db_connect_timeout: int = Field(default=5, ge=1)
     db_echo: bool = False
 
+    # PDF upload and storage settings
+    upload_dir: Path = Field(default=PROJECT_ROOT / "data" / "uploads")
+    max_upload_size_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
+    upload_chunk_size_bytes: int = Field(default=64 * 1024, ge=1024)
+
+    @property
+    def resolved_upload_dir(self) -> Path:
+        """Return the absolute upload directory, resolving relative paths against PROJECT_ROOT."""
+        if self.upload_dir.is_absolute():
+            return self.upload_dir
+        return (PROJECT_ROOT / self.upload_dir).resolve()
+
     def missing_database_settings(self) -> list[str]:
         """Return the names of any required database environment variables that are unset."""
         missing: list[str] = []

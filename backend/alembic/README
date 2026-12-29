@@ -1,0 +1,5 @@
+Generic single-database Alembic configuration for ResearchPilot AI.
+
+Database credentials are loaded dynamically in `env.py` from the repository root `.env`
+file through `app.core.config.get_settings()` and `app.core.database.build_database_url()`.
+ORM model metadata is loaded from `app.core.database.get_metadata()`.
