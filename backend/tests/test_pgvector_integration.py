@@ -28,6 +28,7 @@ from app.models import (
 )
 from app.rag.bm25_retriever import BM25Retriever
 from app.rag.embeddings import SentenceTransformerEmbeddingProvider
+from app.rag.semantic_retriever import SemanticRetriever
 
 
 @pytest.mark.integration
@@ -249,6 +250,259 @@ def test_postgresql_bm25_retriever_fingerprint_provenance_and_cascade_invalidati
                         == []
                     )
                     assert retriever.rebuild_count == 2
+            finally:
+                transaction.rollback()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    os.getenv("RUN_PGVECTOR_INTEGRATION_TESTS") != "1",
+    reason="Set RUN_PGVECTOR_INTEGRATION_TESTS=1 to run live PostgreSQL semantic retrieval tests.",
+)
+def test_postgresql_semantic_retriever_cosine_distance_filtering_and_provenance() -> None:
+    """Verify SemanticRetriever live on PostgreSQL 19 + pgvector inside a rolled-back transaction."""
+
+    class DeterministicProvider:
+        def __init__(self, query_vec: list[float]) -> None:
+            self._query_vec = query_vec
+
+        @property
+        def model_name(self) -> str:
+            return "BAAI/bge-small-en-v1.5"
+
+        @property
+        def dimension(self) -> int:
+            return EMBEDDING_DIMENSION
+
+        def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            return [self._query_vec for _ in texts]
+
+        def embed_query(self, query: str) -> list[float]:
+            return list(self._query_vec)
+
+    query_vec = [0.0] * EMBEDDING_DIMENSION
+    query_vec[0] = 1.0
+    near_vec = [0.8, 0.6] + [0.0] * (EMBEDDING_DIMENSION - 2)
+    far_vec = [0.0] * EMBEDDING_DIMENSION
+    far_vec[1] = 1.0
+
+    settings = get_settings()
+    engine = create_database_engine(settings)
+
+    try:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                with Session(bind=connection) as session:
+                    tok_a = uuid.uuid4().hex
+                    doc_a = Document(
+                        original_filename="pg_semantic_a.pdf",
+                        stored_filename=f"{tok_a}.pdf",
+                        storage_path=f"data/uploads/{tok_a}.pdf",
+                        file_size_bytes=1024,
+                        sha256_hash=tok_a.ljust(64, "1")[:64],
+                        status=DocumentStatus.COMPLETED,
+                        page_count=2,
+                    )
+                    page_a1 = DocumentPage(
+                        page_number=1,
+                        extracted_text="Semantic near chunk part one.",
+                        char_count=29,
+                    )
+                    page_a2 = DocumentPage(
+                        page_number=2,
+                        extracted_text="Semantic near chunk part two.",
+                        char_count=29,
+                    )
+                    doc_a.pages.extend([page_a1, page_a2])
+
+                    tok_b = uuid.uuid4().hex
+                    doc_b = Document(
+                        original_filename="pg_semantic_b.pdf",
+                        stored_filename=f"{tok_b}.pdf",
+                        storage_path=f"data/uploads/{tok_b}.pdf",
+                        file_size_bytes=1024,
+                        sha256_hash=tok_b.ljust(64, "2")[:64],
+                        status=DocumentStatus.COMPLETED,
+                        page_count=1,
+                    )
+                    page_b1 = DocumentPage(
+                        page_number=1,
+                        extracted_text="Orthogonal chunk text.",
+                        char_count=22,
+                    )
+                    doc_b.pages.append(page_b1)
+
+                    tok_failed = uuid.uuid4().hex
+                    doc_failed = Document(
+                        original_filename="pg_semantic_failed.pdf",
+                        stored_filename=f"{tok_failed}.pdf",
+                        storage_path=f"data/uploads/{tok_failed}.pdf",
+                        file_size_bytes=1024,
+                        sha256_hash=tok_failed.ljust(64, "3")[:64],
+                        status=DocumentStatus.FAILED,
+                        page_count=1,
+                    )
+                    page_f1 = DocumentPage(
+                        page_number=1,
+                        extracted_text="Failed document exact vector.",
+                        char_count=29,
+                    )
+                    doc_failed.pages.append(page_f1)
+
+                    session.add_all([doc_a, doc_b, doc_failed])
+                    session.flush()
+
+                    chunk_near = DocumentChunk(
+                        document_id=doc_a.id,
+                        chunk_index=0,
+                        content="Semantic near chunk part one.\n\nSemantic near chunk part two.",
+                        token_count=10,
+                        char_count=60,
+                        page_start=1,
+                        page_end=2,
+                        embedding=near_vec,
+                        embedding_model="BAAI/bge-small-en-v1.5",
+                    )
+                    chunk_near.page_spans.extend(
+                        [
+                            DocumentChunkPage(
+                                document_page_id=page_a1.id,
+                                page_number=1,
+                                char_start=0,
+                                char_end=29,
+                            ),
+                            DocumentChunkPage(
+                                document_page_id=page_a2.id,
+                                page_number=2,
+                                char_start=0,
+                                char_end=29,
+                            ),
+                        ]
+                    )
+                    chunk_null = DocumentChunk(
+                        document_id=doc_a.id,
+                        chunk_index=1,
+                        content="Chunk without embedding.",
+                        token_count=3,
+                        char_count=24,
+                        page_start=1,
+                        page_end=1,
+                        embedding=None,
+                        embedding_model=None,
+                    )
+                    chunk_wrong_model = DocumentChunk(
+                        document_id=doc_a.id,
+                        chunk_index=2,
+                        content="Chunk from mismatched embedding model.",
+                        token_count=5,
+                        char_count=38,
+                        page_start=1,
+                        page_end=1,
+                        embedding=query_vec,
+                        embedding_model="sentence-transformers/all-MiniLM-L6-v2",
+                    )
+                    chunk_far = DocumentChunk(
+                        document_id=doc_b.id,
+                        chunk_index=0,
+                        content="Orthogonal chunk text.",
+                        token_count=3,
+                        char_count=22,
+                        page_start=1,
+                        page_end=1,
+                        embedding=far_vec,
+                        embedding_model="BAAI/bge-small-en-v1.5",
+                    )
+                    chunk_far.page_spans.append(
+                        DocumentChunkPage(
+                            document_page_id=page_b1.id,
+                            page_number=1,
+                            char_start=0,
+                            char_end=22,
+                        )
+                    )
+                    chunk_failed = DocumentChunk(
+                        document_id=doc_failed.id,
+                        chunk_index=0,
+                        content="Failed document exact vector.",
+                        token_count=4,
+                        char_count=29,
+                        page_start=1,
+                        page_end=1,
+                        embedding=query_vec,
+                        embedding_model="BAAI/bge-small-en-v1.5",
+                    )
+                    session.add_all(
+                        [
+                            chunk_near,
+                            chunk_null,
+                            chunk_wrong_model,
+                            chunk_far,
+                            chunk_failed,
+                        ]
+                    )
+                    session.flush()
+
+                    retriever = SemanticRetriever(
+                        DeterministicProvider(query_vec),
+                        hnsw_ef_search=64,
+                    )
+
+                    # 1. Filtered search across doc_a, doc_b, and doc_failed:
+                    # excludes FAILED doc, NULL embedding, and mismatched embedding_model.
+                    hits = retriever.search(
+                        session,
+                        "semantic search test",
+                        top_k=5,
+                        document_ids=[doc_a.id, doc_b.id, doc_failed.id],
+                    )
+                    assert len(hits) == 2
+                    assert [h.rank for h in hits] == [1, 2]
+                    assert [h.chunk.chunk_id for h in hits] == [chunk_near.id, chunk_far.id]
+                    assert math.isclose(hits[0].score, 0.8, rel_tol=1e-5)
+                    assert math.isclose(hits[1].score, 0.0, abs_tol=1e-5)
+                    assert hits[0].chunk.original_filename == "pg_semantic_a.pdf"
+                    assert [s.page_number for s in hits[0].chunk.page_spans] == [1, 2]
+
+                    # Verify actual PostgreSQL session GUC settings after filtered search
+                    ef_after_filtered = session.execute(
+                        text("SELECT current_setting('hnsw.ef_search')")
+                    ).scalar_one()
+                    assert int(ef_after_filtered) == 64
+
+                    iterative_after_filtered = session.execute(
+                        text("SELECT current_setting('hnsw.iterative_scan', true)")
+                    ).scalar_one()
+                    if iterative_after_filtered is not None:
+                        assert iterative_after_filtered == "relaxed_order"
+
+                    # 2. Single-document filter restricted to doc_b excludes doc_a
+                    doc_b_hits = retriever.search(
+                        session,
+                        "semantic search test",
+                        top_k=5,
+                        document_ids=[doc_b.id],
+                    )
+                    assert len(doc_b_hits) == 1
+                    assert doc_b_hits[0].rank == 1
+                    assert doc_b_hits[0].chunk.chunk_id == chunk_far.id
+                    assert doc_b_hits[0].chunk.document_id == doc_b.id
+
+                    # 3. Subsequent unfiltered search in the SAME transaction resets
+                    # hnsw.iterative_scan to 'off' and updates ef_search = max(64, 40*2) = 80
+                    retriever.search(session, "semantic search test", top_k=40)
+                    ef_after_unfiltered = session.execute(
+                        text("SELECT current_setting('hnsw.ef_search')")
+                    ).scalar_one()
+                    assert int(ef_after_unfiltered) == 80
+
+                    iterative_after_unfiltered = session.execute(
+                        text("SELECT current_setting('hnsw.iterative_scan', true)")
+                    ).scalar_one()
+                    if iterative_after_unfiltered is not None:
+                        assert iterative_after_unfiltered == "off"
             finally:
                 transaction.rollback()
     finally:

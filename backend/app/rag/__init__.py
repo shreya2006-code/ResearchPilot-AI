@@ -24,6 +24,7 @@ from app.rag.retrieval_types import (
     RetrievedChunk,
 )
 from app.rag.rrf import DEFAULT_RRF_K, reciprocal_rank_fusion
+from app.rag.semantic_retriever import MAX_HNSW_EF_SEARCH, SemanticRetriever
 
 __all__ = [
     "BM25Retriever",
@@ -33,12 +34,14 @@ __all__ = [
     "EmbeddingProvider",
     "HuggingFaceTokenizer",
     "HybridSearchHit",
+    "MAX_HNSW_EF_SEARCH",
     "PageProvenance",
     "PageTextInput",
     "RankedChunk",
     "RetrievalMode",
     "RetrievalSource",
     "RetrievedChunk",
+    "SemanticRetriever",
     "SentenceTransformerEmbeddingProvider",
     "TextChunk",
     "TokenAwareChunker",
