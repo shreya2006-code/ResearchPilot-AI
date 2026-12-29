@@ -1,8 +1,15 @@
 """Application domain services for ResearchPilot AI."""
 
+from app.services.document_indexing import (
+    DocumentIndexingResult,
+    DocumentIndexingService,
+)
 from app.services.document_ingestion import DocumentIngestionService
 from app.services.exceptions import (
+    DocumentIndexingError,
     DocumentIngestionError,
+    DocumentNotFoundError,
+    DocumentNotReadyError,
     DocumentPersistenceError,
     DuplicateDocumentError,
     FileTooLargeError,
@@ -23,8 +30,13 @@ from app.services.storage import (
 )
 
 __all__ = [
+    "DocumentIndexingError",
+    "DocumentIndexingResult",
+    "DocumentIndexingService",
     "DocumentIngestionError",
     "DocumentIngestionService",
+    "DocumentNotFoundError",
+    "DocumentNotReadyError",
     "DocumentPersistenceError",
     "DuplicateDocumentError",
     "ExtractedPage",

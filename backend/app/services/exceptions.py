@@ -61,3 +61,23 @@ class StorageError(DocumentIngestionError):
 
 class DocumentPersistenceError(DocumentIngestionError):
     """Raised when persisting document metadata or extracted pages to PostgreSQL fails."""
+
+
+class DocumentNotFoundError(DocumentIngestionError):
+    """Raised when a requested document ID does not exist."""
+
+    def __init__(self, document_id: uuid.UUID) -> None:
+        self.document_id = document_id
+        super().__init__(f"Document '{document_id}' was not found.")
+
+
+class DocumentNotReadyError(DocumentIngestionError):
+    """Raised when a document is not in a valid state for indexing."""
+
+    def __init__(self, document_id: uuid.UUID, reason: str) -> None:
+        self.document_id = document_id
+        super().__init__(reason)
+
+
+class DocumentIndexingError(DocumentIngestionError):
+    """Raised when chunking, embedding, or persisting indexed chunks fails."""

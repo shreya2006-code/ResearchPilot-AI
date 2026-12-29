@@ -15,6 +15,7 @@ from alembic.config import Config
 from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
 from packaging.requirements import Requirement
+from pgvector.sqlalchemy import Vector
 from pydantic import SecretStr
 from sqlalchemy import create_engine
 
@@ -90,11 +91,19 @@ def test_alembic_offline_mode_uses_app_config_and_hides_password(
     target_metadata = opts["target_metadata"]
     assert "documents" in target_metadata.tables
     assert "document_pages" in target_metadata.tables
+    assert "document_chunks" in target_metadata.tables
+    assert "document_chunk_pages" in target_metadata.tables
     assert target_metadata.naming_convention == NAMING_CONVENTION
 
-    # Verify custom UTCDateTime renders cleanly to standard SQLAlchemy DateTime
+    # Verify custom UTCDateTime and pgvector Vector render cleanly
     render_item = opts["render_item"]
     assert render_item("type", UTCDateTime(), None) == "sa.DateTime(timezone=True)"
+    fake_autogen = type("FakeAutogen", (), {"imports": set()})()
+    assert (
+        render_item("type", Vector(384), fake_autogen)
+        == "pgvector.sqlalchemy.Vector(384)"
+    )
+    assert "import pgvector.sqlalchemy" in fake_autogen.imports
     assert render_item("type", object(), None) is False
 
     # Verify credentials are never exposed in offline output

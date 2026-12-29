@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     BigInteger,
@@ -24,6 +24,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.types import UTCDateTime, utc_now
+
+if TYPE_CHECKING:
+    from app.models.chunk import DocumentChunk, DocumentChunkPage
 
 
 class DocumentStatus(StrEnum):
@@ -130,6 +133,13 @@ class Document(Base):
         passive_deletes=True,
         order_by="DocumentPage.page_number",
     )
+    chunks: Mapped[list[DocumentChunk]] = relationship(
+        "DocumentChunk",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="DocumentChunk.chunk_index",
+    )
 
     def __repr__(self) -> str:
         status_value = (
@@ -189,6 +199,12 @@ class DocumentPage(Base):
     document: Mapped[Document] = relationship(
         "Document",
         back_populates="pages",
+    )
+    chunk_spans: Mapped[list[DocumentChunkPage]] = relationship(
+        "DocumentChunkPage",
+        back_populates="document_page",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
     def __repr__(self) -> str:

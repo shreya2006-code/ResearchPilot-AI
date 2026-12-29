@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -51,6 +52,33 @@ class Settings(BaseSettings):
     upload_dir: Path = Field(default=PROJECT_ROOT / "data" / "uploads")
     max_upload_size_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
     upload_chunk_size_bytes: int = Field(default=64 * 1024, ge=1024)
+
+    # Chunking and embedding settings (aligned to BAAI/bge-small-en-v1.5)
+    embedding_model_name: str = "BAAI/bge-small-en-v1.5"
+    embedding_dimension: int = Field(default=384, ge=1)
+    embedding_max_seq_length: int = Field(default=512, ge=1)
+    embedding_batch_size: int = Field(default=32, ge=1)
+    embedding_normalize: bool = True
+    embedding_device: str | None = None
+    chunk_target_tokens: int = Field(default=360, ge=1)
+    chunk_max_tokens: int = Field(default=450, ge=1)
+    chunk_overlap_tokens: int = Field(default=64, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_chunking_and_embedding_limits(self) -> Self:
+        if self.chunk_overlap_tokens >= self.chunk_target_tokens:
+            raise ValueError(
+                "chunk_overlap_tokens must be strictly less than chunk_target_tokens."
+            )
+        if self.chunk_target_tokens > self.chunk_max_tokens:
+            raise ValueError(
+                "chunk_target_tokens must be less than or equal to chunk_max_tokens."
+            )
+        if self.chunk_max_tokens > self.embedding_max_seq_length:
+            raise ValueError(
+                "chunk_max_tokens must not exceed embedding_max_seq_length."
+            )
+        return self
 
     @property
     def resolved_upload_dir(self) -> Path:

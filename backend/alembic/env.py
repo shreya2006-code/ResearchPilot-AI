@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from alembic import context
 from alembic.autogenerate.api import AutogenContext
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import URL, create_engine, pool
 
 # Ensure `backend/` is importable even when Alembic is invoked from another directory.
@@ -40,13 +41,19 @@ def render_item(
     obj: Any,
     autogen_context: AutogenContext,
 ) -> str | Literal[False]:
-    """Render custom application SQLAlchemy types as standard SQLAlchemy types.
+    """Render custom application and pgvector SQLAlchemy types cleanly.
 
     Keeps generated migration scripts self-contained and decoupled from internal
-    application type wrappers such as `UTCDateTime`.
+    application type wrappers such as `UTCDateTime`, and ensures `pgvector`
+    imports are emitted for `Vector` columns.
     """
     if type_ == "type" and isinstance(obj, UTCDateTime):
         return "sa.DateTime(timezone=True)"
+    if type_ == "type" and isinstance(obj, Vector):
+        autogen_context.imports.add("import pgvector.sqlalchemy")
+        if obj.dim is not None:
+            return f"pgvector.sqlalchemy.Vector({obj.dim})"
+        return "pgvector.sqlalchemy.Vector()"
     return False
 
 

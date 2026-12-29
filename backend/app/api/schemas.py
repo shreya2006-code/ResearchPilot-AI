@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -23,6 +24,18 @@ class DocumentUploadResponse(BaseModel):
     content_type: str
     sha256_hash: str
     created_at: datetime
+
+
+class DocumentIndexResponse(BaseModel):
+    """Structured response returned after chunking and embedding a document."""
+
+    document_id: uuid.UUID
+    status: Literal["indexed"]
+    chunk_count: int
+    total_tokens: int
+    embedding_model: str
+    embedding_dimension: int
+    reindexed: bool
 
 
 class APIErrorResponse(BaseModel):
