@@ -1,5 +1,15 @@
 """Application domain services for ResearchPilot AI."""
 
+from app.services.answer_generation import (
+    AnswerGenerationResult,
+    AnswerGenerationService,
+    CitationValidationResult,
+    InlineCitationValidationResult,
+    VerifiedCitation,
+    parse_llm_answer_output,
+    validate_and_hydrate_citations,
+    validate_inline_citations,
+)
 from app.services.document_indexing import (
     DocumentIndexingResult,
     DocumentIndexingService,
@@ -30,8 +40,10 @@ from app.services.hybrid_retrieval import (
 )
 from app.services.model_registry import (
     clear_model_registry,
+    close_shared_llm_providers,
     get_shared_bm25_retriever,
     get_shared_embedding_provider,
+    get_shared_llm_provider,
     get_shared_reranker,
     get_shared_tokenizer,
 )
@@ -47,6 +59,9 @@ from app.services.storage import (
 )
 
 __all__ = [
+    "AnswerGenerationResult",
+    "AnswerGenerationService",
+    "CitationValidationResult",
     "DocumentIndexingError",
     "DocumentIndexingResult",
     "DocumentIndexingService",
@@ -61,6 +76,7 @@ __all__ = [
     "FileTooLargeError",
     "HybridRetrievalService",
     "HybridSearchResult",
+    "InlineCitationValidationResult",
     "InvalidDocumentError",
     "InvalidQueryError",
     "MAX_CANDIDATE_K",
@@ -74,10 +90,16 @@ __all__ = [
     "RetrieverProtocol",
     "StorageError",
     "StoredFile",
+    "VerifiedCitation",
     "clear_model_registry",
+    "close_shared_llm_providers",
     "get_shared_bm25_retriever",
     "get_shared_embedding_provider",
+    "get_shared_llm_provider",
     "get_shared_reranker",
     "get_shared_tokenizer",
+    "parse_llm_answer_output",
     "sanitize_original_filename",
+    "validate_and_hydrate_citations",
+    "validate_inline_citations",
 ]

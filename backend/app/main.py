@@ -9,17 +9,22 @@ from fastapi import FastAPI
 
 from app.api.documents import router as documents_router
 from app.api.health import router as health_router
+from app.api.qa import router as qa_router
 from app.api.retrieval import router as retrieval_router
 from app.core.config import Settings, get_settings
 from app.core.database import dispose_engine
 from app.core.middleware import UploadSizeLimitMiddleware
+from app.services.model_registry import close_shared_llm_providers
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and shutdown resources."""
     yield
-    dispose_engine()
+    try:
+        close_shared_llm_providers()
+    finally:
+        dispose_engine()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -38,6 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(health_router)
     application.include_router(documents_router)
     application.include_router(retrieval_router)
+    application.include_router(qa_router)
     return application
 
 

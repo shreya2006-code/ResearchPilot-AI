@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -87,6 +87,17 @@ class Settings(BaseSettings):
     reranker_candidate_limit: int = Field(default=20, ge=1, le=200)
     reranker_device: str | None = None
 
+    # LLM and grounded answer generation settings
+    llm_provider: Literal["gemini"] = "gemini"
+    gemini_api_key: SecretStr | None = Field(default=None)
+    llm_model: str = "gemini-2.5-flash"
+    llm_temperature: float = Field(default=0.1, ge=0.0, le=2.0, allow_inf_nan=False)
+    llm_max_output_tokens: int = Field(default=1024, ge=64, le=8192)
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0, allow_inf_nan=False)
+    qa_default_top_k: int = Field(default=8, ge=1)
+    qa_max_context_chunks: int = Field(default=8, ge=1, le=50)
+    qa_max_context_tokens: int = Field(default=3000, ge=256, le=32000)
+
     @field_validator("reranker_model_name")
     @classmethod
     def _normalize_reranker_model_name(cls, value: str) -> str:
@@ -102,6 +113,34 @@ class Settings(BaseSettings):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _normalize_llm_provider(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("gemini_api_key", mode="before")
+    @classmethod
+    def _normalize_gemini_api_key(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, SecretStr):
+            cleaned = value.get_secret_value().strip()
+            return SecretStr(cleaned) if cleaned else None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    @field_validator("llm_model")
+    @classmethod
+    def _normalize_llm_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("llm_model must not be empty.")
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_chunking_and_embedding_limits(self) -> Self:
@@ -127,6 +166,18 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "retrieval_default_top_k must not exceed reranker_candidate_limit "
+                "when reranker_enabled is True."
+            )
+        if self.qa_default_top_k > self.retrieval_max_top_k:
+            raise ValueError(
+                "qa_default_top_k must not exceed retrieval_max_top_k."
+            )
+        if (
+            self.reranker_enabled
+            and self.qa_default_top_k > self.reranker_candidate_limit
+        ):
+            raise ValueError(
+                "qa_default_top_k must not exceed reranker_candidate_limit "
                 "when reranker_enabled is True."
             )
         if self.max_pdf_page_chars > self.max_pdf_extracted_chars:

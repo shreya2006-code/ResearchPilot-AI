@@ -8,6 +8,8 @@ per process.
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import threading
 from typing import TYPE_CHECKING
 
@@ -16,8 +18,11 @@ from app.rag.chunker import HuggingFaceTokenizer
 from app.rag.embeddings import SentenceTransformerEmbeddingProvider
 
 if TYPE_CHECKING:
+    from app.llm.base import LLMProvider
     from app.rag.bm25_retriever import BM25Retriever
     from app.rag.reranker import CrossEncoderReranker
+
+logger = logging.getLogger(__name__)
 
 _registry_lock = threading.Lock()
 _tokenizers: dict[str, HuggingFaceTokenizer] = {}
@@ -27,6 +32,10 @@ _embedding_providers: dict[
 ] = {}
 _bm25_retrievers: dict[tuple[float, float], BM25Retriever] = {}
 _rerankers: dict[tuple[str, int, int, str | None], CrossEncoderReranker] = {}
+_llm_providers: dict[
+    tuple[str, str, float, int, float, str | None],
+    LLMProvider,
+] = {}
 
 
 def get_shared_tokenizer(settings: Settings | None = None) -> HuggingFaceTokenizer:
@@ -141,10 +150,90 @@ def get_shared_reranker(settings: Settings | None = None) -> CrossEncoderReranke
         return cached
 
 
+def get_shared_llm_provider(settings: Settings | None = None) -> LLMProvider:
+    """Return the process-shared lazy LLMProvider for the configured provider/model.
+
+    Hashes any configured API key when building the cache key so raw secret
+    values are never stored in registry dictionary keys.
+    """
+    resolved = settings if settings is not None else get_settings()
+    provider_name = resolved.llm_provider.strip().lower()
+    model_name = resolved.llm_model.strip()
+
+    key_fingerprint: str | None = None
+    if resolved.gemini_api_key is not None:
+        raw_secret = resolved.gemini_api_key.get_secret_value().strip()
+        if raw_secret:
+            key_fingerprint = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+
+    key = (
+        provider_name,
+        model_name,
+        float(resolved.llm_temperature),
+        resolved.llm_max_output_tokens,
+        float(resolved.llm_timeout_seconds),
+        key_fingerprint,
+    )
+
+    cached = _llm_providers.get(key)
+    if cached is not None:
+        return cached
+
+    with _registry_lock:
+        cached = _llm_providers.get(key)
+        if cached is None:
+            if provider_name == "gemini":
+                from app.llm.gemini import GeminiLLMProvider
+
+                cached = GeminiLLMProvider(
+                    api_key=resolved.gemini_api_key,
+                    model_name=model_name,
+                    temperature=resolved.llm_temperature,
+                    max_output_tokens=resolved.llm_max_output_tokens,
+                    timeout_seconds=resolved.llm_timeout_seconds,
+                )
+            else:
+                from app.llm.exceptions import LLMConfigurationError
+
+                raise LLMConfigurationError(
+                    f"Unsupported LLM provider configured: {provider_name!r}."
+                )
+            _llm_providers[key] = cached
+        return cached
+
+
+def _close_providers_safely(providers: list[LLMProvider]) -> None:
+    """Close each provider independently, logging only safe class names on failure."""
+    for provider in providers:
+        close_fn = getattr(provider, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.warning(
+                    "Failed to close shared LLM provider %s cleanly (%s).",
+                    type(provider).__name__,
+                    type(exc).__name__,
+                )
+
+
+def close_shared_llm_providers() -> None:
+    """Evict and close all cached LLM providers safely outside the registry lock."""
+    with _registry_lock:
+        providers = list(_llm_providers.values())
+        _llm_providers.clear()
+
+    _close_providers_safely(providers)
+
+
 def clear_model_registry() -> None:
-    """Clear all cached tokenizer, embedding provider, BM25, and reranker instances."""
+    """Clear all cached tokenizer, embedding, BM25, reranker, and LLM instances."""
     with _registry_lock:
         _tokenizers.clear()
         _embedding_providers.clear()
         _bm25_retrievers.clear()
         _rerankers.clear()
+        providers = list(_llm_providers.values())
+        _llm_providers.clear()
+
+    _close_providers_safely(providers)

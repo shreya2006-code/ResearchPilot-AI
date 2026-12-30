@@ -9,11 +9,17 @@ from app.rag.chunker import (
     TokenAwareChunker,
     TokenizerProtocol,
 )
+from app.rag.context_builder import BuiltContext, ContextBuilder, ContextSource
 from app.rag.embeddings import (
     EmbeddingGenerationError,
     EmbeddingProvider,
     SentenceTransformerEmbeddingProvider,
     validate_embedding_vectors,
+)
+from app.rag.prompt_builder import (
+    GROUNDED_SYSTEM_PROMPT,
+    GroundedPrompt,
+    GroundedPromptBuilder,
 )
 from app.rag.reranker import (
     DEFAULT_RERANKER_MODEL,
@@ -35,12 +41,18 @@ from app.rag.semantic_retriever import MAX_HNSW_EF_SEARCH, SemanticRetriever
 
 __all__ = [
     "BM25Retriever",
+    "BuiltContext",
     "ChunkPageSpan",
+    "ContextBuilder",
+    "ContextSource",
     "CrossEncoderReranker",
     "DEFAULT_RERANKER_MODEL",
     "DEFAULT_RRF_K",
     "EmbeddingGenerationError",
     "EmbeddingProvider",
+    "GROUNDED_SYSTEM_PROMPT",
+    "GroundedPrompt",
+    "GroundedPromptBuilder",
     "HuggingFaceTokenizer",
     "HybridSearchHit",
     "MAX_HNSW_EF_SEARCH",

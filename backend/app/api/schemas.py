@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.llm.types import AnswerStatus
 from app.models import DocumentStatus
 from app.rag.retrieval_types import RetrievalMode
 
@@ -168,3 +169,122 @@ class APIErrorResponse(BaseModel):
     detail: str
     error_code: str
     document_id: uuid.UUID | None = None
+
+
+class QARequest(BaseModel):
+    """Request payload for grounded scientific question answering."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(..., description="Scientific research question to answer.")
+    document_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional list of up to 100 unique document UUIDs to scope retrieval.",
+    )
+    top_k: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum number of chunks to retrieve (defaults to server QA config).",
+    )
+    mode: RetrievalMode = Field(
+        default="hybrid",
+        description="Retrieval strategy: 'hybrid', 'semantic', or 'bm25'.",
+    )
+    rerank: bool | None = Field(
+        default=None,
+        description=(
+            "Optional override to enable or disable cross-encoder reranking before "
+            "context construction."
+        ),
+    )
+    include_retrieved_chunks: bool = Field(
+        default=False,
+        description="When true, include full retrieved chunk metadata in the response.",
+    )
+
+    @field_validator("question")
+    @classmethod
+    def _validate_question(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Question must not be blank.")
+        if len(cleaned) > 2000:
+            raise ValueError("Question must not exceed 2000 characters.")
+        return cleaned
+
+    @field_validator("top_k", mode="before")
+    @classmethod
+    def _reject_boolean_top_k(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("top_k must be a positive integer.")
+        return value
+
+    @field_validator("rerank", mode="before")
+    @classmethod
+    def _validate_strict_bool_rerank(cls, value: object) -> object:
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("rerank must be a boolean or null.")
+        return value
+
+    @field_validator("include_retrieved_chunks", mode="before")
+    @classmethod
+    def _validate_strict_bool_include_chunks(cls, value: object) -> object:
+        if not isinstance(value, bool):
+            raise ValueError("include_retrieved_chunks must be a boolean.")
+        return value
+
+    @field_validator("document_ids")
+    @classmethod
+    def _validate_document_ids(
+        cls,
+        value: list[uuid.UUID] | None,
+    ) -> list[uuid.UUID] | None:
+        if value is None:
+            return None
+        if len(value) == 0:
+            raise ValueError("document_ids must not be an empty list.")
+        if len(set(value)) != len(value):
+            raise ValueError("document_ids must not contain duplicate UUIDs.")
+        return value
+
+
+class AnswerCitationResponse(BaseModel):
+    """Verified page-level citation linking an answer claim to a retrieved chunk."""
+
+    source_label: str
+    document_id: uuid.UUID
+    chunk_id: uuid.UUID
+    original_filename: str
+    chunk_index: int
+    page_start: int
+    page_end: int
+    page_numbers: list[int]
+    page_spans: list[PageProvenanceResponse]
+    quote: str | None = None
+
+
+class TokenUsageResponse(BaseModel):
+    """Token consumption reported by the LLM provider."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+class QAResponse(BaseModel):
+    """Structured grounded answer response returned by POST /api/v1/qa/ask."""
+
+    question: str
+    status: AnswerStatus
+    answer: str
+    citations: list[AnswerCitationResponse]
+    retrieval_mode: RetrievalMode
+    reranked: bool = False
+    rerank_model: str | None = None
+    context_chunk_count: int
+    context_token_count: int
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    usage: TokenUsageResponse | None = None
+    retrieved_chunks: list[RetrievalHitResponse] | None = None

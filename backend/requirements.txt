@@ -11,3 +11,4 @@ pydantic-settings
 python-multipart
 pytest
 httpx
+google-genai==3.12.0
