@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from pathlib import Path
 from typing import BinaryIO
 
 from sqlalchemy import select
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Document, DocumentPage, DocumentStatus
 from app.services.exceptions import (
+    DocumentLimitExceededError,
     DocumentPersistenceError,
     DuplicateDocumentError,
     InvalidDocumentError,
@@ -44,9 +46,11 @@ class DocumentIngestionService:
         """Execute the full PDF ingestion lifecycle (`pending -> processing -> completed`).
 
         Cleans up stored files when pre-persistence validation, duplicate detection,
-        or initial DB persistence fails. When extraction or page persistence fails
-        after a ``Document`` record exists, transitions the document to ``failed``
-        with a safe error message and guarantees no partial page rows remain.
+        or initial DB persistence fails. When processing, extraction, or page
+        persistence fails after a ``Document`` record exists, transitions the
+        document to ``failed`` with a safe error message, guarantees no partial
+        page rows remain, and deletes the physical PDF only if the ``failed``
+        database update succeeds.
         """
         stored_file = self._storage.store_stream(file_stream, original_filename)
 
@@ -109,6 +113,12 @@ class DocumentIngestionService:
                 "Failed to transition document to processing (%s).",
                 type(exc).__name__,
             )
+            self._fail_and_cleanup_stored_file(
+                session,
+                document,
+                stored_file.absolute_path,
+                error_message="Failed to update document processing status.",
+            )
             raise DocumentPersistenceError(
                 "Failed to update document processing status."
             ) from exc
@@ -117,27 +127,39 @@ class DocumentIngestionService:
         try:
             extraction_result = self._extractor.extract_pages(stored_file.absolute_path)
         except NoExtractableTextError as exc:
-            self._mark_document_failed(
+            self._fail_and_cleanup_stored_file(
                 session,
                 document,
+                stored_file.absolute_path,
                 error_message=str(exc),
                 page_count=exc.page_count,
             )
             exc.document_id = document.id
             raise
-        except (PDFExtractionError, InvalidDocumentError) as exc:
-            self._mark_document_failed(
+        except DocumentLimitExceededError as exc:
+            self._fail_and_cleanup_stored_file(
                 session,
                 document,
+                stored_file.absolute_path,
+                error_message=str(exc),
+            )
+            exc.document_id = document.id
+            raise
+        except (PDFExtractionError, InvalidDocumentError) as exc:
+            self._fail_and_cleanup_stored_file(
+                session,
+                document,
+                stored_file.absolute_path,
                 error_message=str(exc),
             )
             raise
         except Exception as exc:
             logger.error("Unexpected PDF extraction error (%s).", type(exc).__name__)
             safe_message = "Failed to extract text from the uploaded PDF."
-            self._mark_document_failed(
+            self._fail_and_cleanup_stored_file(
                 session,
                 document,
+                stored_file.absolute_path,
                 error_message=safe_message,
             )
             raise PDFExtractionError(safe_message) from exc
@@ -161,9 +183,10 @@ class DocumentIngestionService:
         except SQLAlchemyError as exc:
             session.rollback()
             logger.error("Failed to persist extracted pages (%s).", type(exc).__name__)
-            self._mark_document_failed(
+            self._fail_and_cleanup_stored_file(
                 session,
                 document,
+                stored_file.absolute_path,
                 error_message="Failed to persist extracted document pages.",
             )
             raise DocumentPersistenceError(
@@ -172,6 +195,39 @@ class DocumentIngestionService:
 
         session.refresh(document)
         return document
+
+    def _fail_and_cleanup_stored_file(
+        self,
+        session: Session,
+        document: Document,
+        file_path: Path,
+        *,
+        error_message: str,
+        page_count: int | None = None,
+    ) -> None:
+        """Mark a document FAILED and remove its physical PDF only if DB update succeeds.
+
+        If persisting the FAILED status fails, retains the physical PDF so the
+        database record does not point to a deleted file while still pending or
+        processing. Filesystem cleanup errors are logged safely and never mask
+        the original ingestion exception.
+        """
+        failed_persisted = self._mark_document_failed(
+            session,
+            document,
+            error_message=error_message,
+            page_count=page_count,
+        )
+        if not failed_persisted:
+            return
+
+        try:
+            self._storage.delete_file(file_path)
+        except Exception as exc:
+            logger.warning(
+                "Failed to delete stored PDF after marking document failed (%s).",
+                type(exc).__name__,
+            )
 
     @staticmethod
     def _find_duplicate_document_id(
@@ -195,17 +251,22 @@ class DocumentIngestionService:
         *,
         error_message: str,
         page_count: int | None = None,
-    ) -> None:
-        """Persist a safe `failed` state on an existing Document record."""
+    ) -> bool:
+        """Persist a safe `failed` state on an existing Document record.
+
+        Returns True when the database commit succeeds, False otherwise.
+        """
         try:
             document.status = DocumentStatus.FAILED
             document.error_message = error_message
             if page_count is not None:
                 document.page_count = page_count
             session.commit()
+            return True
         except SQLAlchemyError as exc:
             session.rollback()
             logger.error(
                 "Failed to record document failure status (%s).",
                 type(exc).__name__,
             )
+            return False

@@ -8,6 +8,7 @@ from app.services.document_ingestion import DocumentIngestionService
 from app.services.exceptions import (
     DocumentIndexingError,
     DocumentIngestionError,
+    DocumentLimitExceededError,
     DocumentNotFoundError,
     DocumentNotReadyError,
     DocumentPersistenceError,
@@ -51,6 +52,7 @@ __all__ = [
     "DocumentIndexingService",
     "DocumentIngestionError",
     "DocumentIngestionService",
+    "DocumentLimitExceededError",
     "DocumentNotFoundError",
     "DocumentNotReadyError",
     "DocumentPersistenceError",

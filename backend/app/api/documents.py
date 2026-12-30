@@ -22,6 +22,7 @@ from app.services.document_indexing import DocumentIndexingService
 from app.services.document_ingestion import DocumentIngestionService
 from app.services.exceptions import (
     DocumentIndexingError,
+    DocumentLimitExceededError,
     DocumentNotFoundError,
     DocumentNotReadyError,
     DocumentPersistenceError,
@@ -51,7 +52,11 @@ def get_document_ingestion_service(
         max_upload_size_bytes=settings.max_upload_size_bytes,
         chunk_size_bytes=settings.upload_chunk_size_bytes,
     )
-    extractor = PyMuPDFExtractor()
+    extractor = PyMuPDFExtractor(
+        max_pages=settings.max_pdf_pages,
+        max_page_chars=settings.max_pdf_page_chars,
+        max_total_chars=settings.max_pdf_extracted_chars,
+    )
     return DocumentIngestionService(storage=storage, extractor=extractor)
 
 
@@ -110,7 +115,10 @@ def _error_response(
         },
         status.HTTP_422_UNPROCESSABLE_CONTENT: {
             "model": APIErrorResponse,
-            "description": "PDF contains no extractable text or extraction failed.",
+            "description": (
+                "PDF contains no extractable text, exceeds configured page or "
+                "extracted-text limits, or extraction failed."
+            ),
         },
         status.HTTP_500_INTERNAL_SERVER_ERROR: {
             "model": APIErrorResponse,
@@ -162,6 +170,13 @@ async def upload_document(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
             error_code="no_extractable_text",
+            document_id=exc.document_id,
+        )
+    except DocumentLimitExceededError as exc:
+        return _error_response(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+            error_code="document_limit_exceeded",
             document_id=exc.document_id,
         )
     except PDFExtractionError as exc:

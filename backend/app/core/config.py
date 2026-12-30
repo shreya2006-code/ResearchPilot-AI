@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     upload_dir: Path = Field(default=PROJECT_ROOT / "data" / "uploads")
     max_upload_size_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
     upload_chunk_size_bytes: int = Field(default=64 * 1024, ge=1024)
+    upload_multipart_overhead_bytes: int = Field(
+        default=64 * 1024,
+        ge=1024,
+        le=1024 * 1024,
+    )
+    max_pdf_pages: int = Field(default=500, ge=1)
+    max_pdf_page_chars: int = Field(default=200_000, ge=1)
+    max_pdf_extracted_chars: int = Field(default=5_000_000, ge=1)
 
     # Chunking and embedding settings (aligned to BAAI/bge-small-en-v1.5)
     embedding_model_name: str = "BAAI/bge-small-en-v1.5"
@@ -121,7 +129,16 @@ class Settings(BaseSettings):
                 "retrieval_default_top_k must not exceed reranker_candidate_limit "
                 "when reranker_enabled is True."
             )
+        if self.max_pdf_page_chars > self.max_pdf_extracted_chars:
+            raise ValueError(
+                "max_pdf_page_chars must not exceed max_pdf_extracted_chars."
+            )
         return self
+
+    @property
+    def max_upload_request_bytes(self) -> int:
+        """Maximum raw HTTP body size allowed for PDF uploads (file + multipart framing)."""
+        return self.max_upload_size_bytes + self.upload_multipart_overhead_bytes
 
     @property
     def resolved_upload_dir(self) -> Path:

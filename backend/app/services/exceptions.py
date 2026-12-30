@@ -55,6 +55,27 @@ class PDFExtractionError(DocumentIngestionError):
     """Raised when PyMuPDF fails while extracting text from an opened PDF."""
 
 
+class DocumentLimitExceededError(DocumentIngestionError):
+    """Raised when a PDF exceeds configured page-count or extracted-text limits."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        limit_name: str,
+        limit_value: int,
+        actual_value: int | None = None,
+        page_number: int | None = None,
+        document_id: uuid.UUID | None = None,
+    ) -> None:
+        self.limit_name = limit_name
+        self.limit_value = limit_value
+        self.actual_value = actual_value
+        self.page_number = page_number
+        self.document_id = document_id
+        super().__init__(message)
+
+
 class StorageError(DocumentIngestionError):
     """Raised when persisting or cleaning up a PDF file on disk fails."""
 

@@ -24,9 +24,12 @@ from app.main import create_app
 from app.models import Document, DocumentPage, DocumentStatus
 from app.services.document_ingestion import DocumentIngestionService
 from app.services.exceptions import (
+    DocumentLimitExceededError,
     DocumentPersistenceError,
     FileTooLargeError,
     InvalidDocumentError,
+    NoExtractableTextError,
+    PDFExtractionError,
 )
 from app.services.pdf_extractor import PyMuPDFExtractor
 from app.services.storage import PDFStorageService, sanitize_original_filename
@@ -453,6 +456,7 @@ def test_duplicate_pdf_upload_returns_409_and_cleans_up_duplicate_file(
 def test_scanned_pdf_with_no_extractable_text_marks_document_failed_and_returns_422(
     test_client: TestClient,
     session_factory: sessionmaker[Session],
+    upload_dir: Path,
 ) -> None:
     blank_pdf_bytes = _build_pdf_bytes([None, None])
 
@@ -467,11 +471,14 @@ def test_scanned_pdf_with_no_extractable_text_marks_document_failed_and_returns_
     assert "OCR" in body["detail"]
     doc_id = uuid.UUID(body["document_id"])
 
+    # Physical PDF is deleted once FAILED status is persisted; DB metadata stays intact.
+    assert list(upload_dir.glob("*")) == []
     with session_factory() as session:
         doc = session.get(Document, doc_id)
         assert doc is not None
         assert doc.status is DocumentStatus.FAILED
         assert doc.page_count == 2
+        assert doc.storage_path.startswith("data/uploads/")
         assert doc.error_message is not None
         assert "OCR" in doc.error_message
         assert session.scalars(select(DocumentPage)).all() == []
@@ -539,11 +546,14 @@ def test_page_persistence_failure_rolls_back_pages_and_marks_document_failed(
         with pytest.raises(DocumentPersistenceError):
             service.ingest_pdf(session, io.BytesIO(pdf_bytes), "page_commit_fail.pdf")
 
+    # Stored PDF is deleted once FAILED status is persisted; DB metadata is preserved.
+    assert list(upload_dir.glob("*")) == []
     with session_factory() as session:
         docs = session.scalars(select(Document)).all()
         pages = session.scalars(select(DocumentPage)).all()
         assert len(docs) == 1
         assert docs[0].status is DocumentStatus.FAILED
+        assert docs[0].storage_path.startswith("data/uploads/")
         assert docs[0].error_message == "Failed to persist extracted document pages."
         assert pages == []
 
@@ -579,3 +589,429 @@ def test_lifecycle_transitions_pending_processing_completed(
         DocumentStatus.PROCESSING,
         DocumentStatus.COMPLETED,
     ]
+
+
+# --- Priority 2: PDF page-count and extracted-text resource limit tests ---
+
+
+def _make_limited_client(
+    *,
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+    max_pdf_pages: int = 500,
+    max_pdf_page_chars: int = 200_000,
+    max_pdf_extracted_chars: int = 5_000_000,
+) -> TestClient:
+    test_settings = Settings(
+        _env_file=None,
+        upload_dir=upload_dir,
+        max_upload_size_bytes=512 * 1024,
+        upload_chunk_size_bytes=1024,
+        max_pdf_pages=max_pdf_pages,
+        max_pdf_page_chars=max_pdf_page_chars,
+        max_pdf_extracted_chars=max_pdf_extracted_chars,
+    )
+    app = create_app(settings=test_settings)
+
+    def override_get_db() -> Generator[Session, None, None]:
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    def override_ingestion_service() -> DocumentIngestionService:
+        storage = PDFStorageService(
+            upload_dir=upload_dir,
+            max_upload_size_bytes=test_settings.max_upload_size_bytes,
+            chunk_size_bytes=test_settings.upload_chunk_size_bytes,
+            project_root=upload_dir.parents[1],
+        )
+        extractor = PyMuPDFExtractor(
+            max_pages=test_settings.max_pdf_pages,
+            max_page_chars=test_settings.max_pdf_page_chars,
+            max_total_chars=test_settings.max_pdf_extracted_chars,
+        )
+        return DocumentIngestionService(storage=storage, extractor=extractor)
+
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_document_ingestion_service] = override_ingestion_service
+    return TestClient(app)
+
+
+def test_pdf_exactly_at_page_limit_is_accepted_and_one_above_is_rejected_cleanly(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+) -> None:
+    pdf_3_pages = _build_pdf_bytes(["Page 1", "Page 2", "Page 3"])
+    pdf_4_pages = _build_pdf_bytes(["Page 1", "Page 2", "Page 3", "Page 4"])
+
+    with _make_limited_client(
+        session_factory=session_factory,
+        upload_dir=upload_dir,
+        max_pdf_pages=3,
+    ) as client:
+        # 1. One page above limit -> 422, no DB row, no stored file, no path leakage
+        over_resp = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("four_pages.pdf", pdf_4_pages, "application/pdf")},
+        )
+        assert over_resp.status_code == 422
+        over_body = over_resp.json()
+        assert over_body["error_code"] == "document_limit_exceeded"
+        assert "3 pages" in over_body["detail"]
+        assert "document_id" not in over_body
+        assert str(upload_dir) not in over_resp.text
+        assert list(upload_dir.glob("*")) == []
+        with session_factory() as session:
+            assert session.scalars(select(Document)).all() == []
+            assert session.scalars(select(DocumentPage)).all() == []
+
+        # 2. Exactly at page limit (3 pages) -> 201 accepted
+        ok_resp = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("three_pages.pdf", pdf_3_pages, "application/pdf")},
+        )
+        assert ok_resp.status_code == 201
+        assert ok_resp.json()["page_count"] == 3
+        assert ok_resp.json()["status"] == "completed"
+
+
+def test_page_exceeding_per_page_char_limit_marks_document_failed_with_no_partial_pages(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+) -> None:
+    pdf_bytes = _build_pdf_bytes(
+        [
+            "Short first page.",
+            "Second page has way too many characters for the configured page limit.",
+            "Third page should never be persisted.",
+        ]
+    )
+
+    with _make_limited_client(
+        session_factory=session_factory,
+        upload_dir=upload_dir,
+        max_pdf_pages=10,
+        max_pdf_page_chars=40,
+        max_pdf_extracted_chars=500,
+    ) as client:
+        resp = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("dense_page.pdf", pdf_bytes, "application/pdf")},
+        )
+
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["error_code"] == "document_limit_exceeded"
+    assert "40 characters per page" in body["detail"]
+    assert str(upload_dir) not in resp.text
+    doc_id = uuid.UUID(body["document_id"])
+
+    assert list(upload_dir.glob("*")) == []
+    with session_factory() as session:
+        doc = session.get(Document, doc_id)
+        assert doc is not None
+        assert doc.status is DocumentStatus.FAILED
+        assert doc.storage_path.startswith("data/uploads/")
+        assert doc.error_message is not None
+        assert "40 characters per page" in doc.error_message
+        assert session.scalars(select(DocumentPage)).all() == []
+
+
+def test_document_exceeding_total_char_limit_marks_document_failed_with_no_partial_pages(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+) -> None:
+    pdf_bytes = _build_pdf_bytes(
+        [
+            "Page one text: twenty-five.",
+            "Page two text: twenty-five.",
+            "Page three pushes total over limit.",
+        ]
+    )
+
+    with _make_limited_client(
+        session_factory=session_factory,
+        upload_dir=upload_dir,
+        max_pdf_pages=10,
+        max_pdf_page_chars=50,
+        max_pdf_extracted_chars=65,
+    ) as client:
+        resp = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("long_doc.pdf", pdf_bytes, "application/pdf")},
+        )
+
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["error_code"] == "document_limit_exceeded"
+    assert "65 characters" in body["detail"]
+    assert str(upload_dir) not in resp.text
+    doc_id = uuid.UUID(body["document_id"])
+
+    assert list(upload_dir.glob("*")) == []
+    with session_factory() as session:
+        doc = session.get(Document, doc_id)
+        assert doc is not None
+        assert doc.status is DocumentStatus.FAILED
+        assert doc.storage_path.startswith("data/uploads/")
+        assert doc.error_message is not None
+        assert "65 characters" in doc.error_message
+        assert session.scalars(select(DocumentPage)).all() == []
+
+
+def test_pdf_exactly_at_extracted_text_limits_is_accepted(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+    tmp_path: Path,
+) -> None:
+    pdf_bytes = _build_pdf_bytes(
+        [
+            "Exact page one content.",
+            "Exact page two content here.",
+        ]
+    )
+    probe_path = tmp_path / "probe.pdf"
+    probe_path.write_bytes(pdf_bytes)
+    probe_result = PyMuPDFExtractor().extract_pages(probe_path)
+
+    exact_page_max = max(page.char_count for page in probe_result.pages)
+    exact_total = probe_result.total_char_count
+    assert exact_total > exact_page_max
+
+    with _make_limited_client(
+        session_factory=session_factory,
+        upload_dir=upload_dir,
+        max_pdf_pages=2,
+        max_pdf_page_chars=exact_page_max,
+        max_pdf_extracted_chars=exact_total,
+    ) as client:
+        resp = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("exact_chars.pdf", pdf_bytes, "application/pdf")},
+        )
+
+    assert resp.status_code == 201
+    assert resp.json()["status"] == "completed"
+    assert resp.json()["page_count"] == 2
+    with session_factory() as session:
+        pages = session.scalars(select(DocumentPage)).all()
+        assert len(pages) == 2
+        assert sum(p.char_count for p in pages) == exact_total
+
+
+def test_extractor_aborts_incrementally_without_reading_remaining_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    pages_read: list[int] = []
+
+    class _FakePage:
+        def __init__(self, page_number: int, text: str) -> None:
+            self._page_number = page_number
+            self._text = text
+
+        def get_text(self, _mode: str = "text") -> str:
+            pages_read.append(self._page_number)
+            return self._text
+
+    class _FakePdfDoc:
+        is_pdf = True
+        needs_pass = False
+        page_count = 10
+
+        def __enter__(self) -> _FakePdfDoc:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def __iter__(self):
+            for idx in range(1, 11):
+                yield _FakePage(idx, "A" * 30)
+
+    monkeypatch.setattr(pymupdf, "open", lambda *_a, **_kw: _FakePdfDoc())
+
+    # Total cap = 50 -> page 1 (30 chars OK), page 2 (60 > 50 -> immediate stop!)
+    extractor = PyMuPDFExtractor(max_pages=10, max_page_chars=40, max_total_chars=50)
+    with pytest.raises(DocumentLimitExceededError) as exc_info:
+        extractor.extract_pages(tmp_path / "synthetic.pdf")
+
+    assert exc_info.value.limit_name == "max_pdf_extracted_chars"
+    assert exc_info.value.page_number == 2
+    # Pages 3 through 10 must never be extracted!
+    assert pages_read == [1, 2]
+
+
+def test_extractor_constructor_and_dependency_wiring() -> None:
+    with pytest.raises(ValueError, match="max_pages"):
+        PyMuPDFExtractor(max_pages=0)
+    with pytest.raises(ValueError, match="max_pages"):
+        PyMuPDFExtractor(max_pages=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_page_chars"):
+        PyMuPDFExtractor(max_page_chars=0)
+    with pytest.raises(ValueError, match="max_total_chars"):
+        PyMuPDFExtractor(max_page_chars=100, max_total_chars=99)
+
+    custom_settings = Settings(
+        _env_file=None,
+        max_pdf_pages=25,
+        max_pdf_page_chars=10_000,
+        max_pdf_extracted_chars=50_000,
+    )
+    service = get_document_ingestion_service(custom_settings)
+    assert service._extractor.max_pages == 25
+    assert service._extractor.max_page_chars == 10_000
+    assert service._extractor.max_total_chars == 50_000
+
+    # OpenAPI 422 response documents configured content limits
+    openapi = create_app(settings=custom_settings).openapi()
+    desc_422 = openapi["paths"]["/api/v1/documents/upload"]["post"]["responses"]["422"]["description"]
+    assert "limits" in desc_422.lower()
+
+
+# --- Priority 3: Safe stored-PDF cleanup after failed ingestion tests ---
+
+
+@pytest.mark.parametrize(
+    "extraction_exc, expected_exc_type",
+    [
+        (PDFExtractionError("Corrupted stream during extraction."), PDFExtractionError),
+        (InvalidDocumentError("Malformed page tree during extraction."), InvalidDocumentError),
+        (RuntimeError("unexpected C parser crash"), PDFExtractionError),
+    ],
+)
+def test_extraction_and_unexpected_failures_mark_failed_and_delete_stored_pdf(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+    extraction_exc: Exception,
+    expected_exc_type: type[Exception],
+) -> None:
+    pdf_bytes = _build_pdf_bytes(["Valid structure, fails during extraction"])
+    storage = PDFStorageService(
+        upload_dir=upload_dir,
+        max_upload_size_bytes=1024 * 1024,
+        project_root=upload_dir.parents[1],
+    )
+    extractor = PyMuPDFExtractor()
+    extractor.extract_pages = MagicMock(side_effect=extraction_exc)  # type: ignore[method-assign]
+    service = DocumentIngestionService(storage=storage, extractor=extractor)
+
+    with session_factory() as session:
+        with pytest.raises(expected_exc_type):
+            service.ingest_pdf(session, io.BytesIO(pdf_bytes), "extract_fail.pdf")
+
+    assert list(upload_dir.glob("*")) == []
+    with session_factory() as session:
+        docs = session.scalars(select(Document)).all()
+        assert len(docs) == 1
+        assert docs[0].status is DocumentStatus.FAILED
+        assert docs[0].storage_path.startswith("data/uploads/")
+        assert docs[0].error_message is not None
+        assert session.scalars(select(DocumentPage)).all() == []
+
+
+def test_processing_transition_failure_marks_failed_and_deletes_pdf_when_possible(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+) -> None:
+    pdf_bytes = _build_pdf_bytes(["Processing transition failure test"])
+    storage = PDFStorageService(
+        upload_dir=upload_dir,
+        max_upload_size_bytes=1024 * 1024,
+        project_root=upload_dir.parents[1],
+    )
+    service = DocumentIngestionService(storage=storage, extractor=PyMuPDFExtractor())
+
+    with session_factory() as session:
+        real_commit = session.commit
+        commit_count = 0
+
+        def fail_second_commit_only() -> None:
+            nonlocal commit_count
+            commit_count += 1
+            # Commit 1 = PENDING succeeds, Commit 2 = PROCESSING fails, Commit 3 = FAILED succeeds
+            if commit_count == 2:
+                raise OperationalError("UPDATE documents", {}, Exception("transient lock"))
+            real_commit()
+
+        session.commit = fail_second_commit_only  # type: ignore[method-assign]
+        with pytest.raises(DocumentPersistenceError):
+            service.ingest_pdf(session, io.BytesIO(pdf_bytes), "proc_fail.pdf")
+
+    assert list(upload_dir.glob("*")) == []
+    with session_factory() as session:
+        docs = session.scalars(select(Document)).all()
+        assert len(docs) == 1
+        assert docs[0].status is DocumentStatus.FAILED
+        assert docs[0].storage_path.startswith("data/uploads/")
+        assert docs[0].error_message == "Failed to update document processing status."
+
+
+def test_stored_pdf_is_retained_if_marking_document_failed_cannot_be_persisted(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+) -> None:
+    pdf_bytes = _build_pdf_bytes([None, None])  # Triggers NoExtractableTextError
+    storage = PDFStorageService(
+        upload_dir=upload_dir,
+        max_upload_size_bytes=1024 * 1024,
+        project_root=upload_dir.parents[1],
+    )
+    service = DocumentIngestionService(storage=storage, extractor=PyMuPDFExtractor())
+
+    with session_factory() as session:
+        real_commit = session.commit
+        commit_count = 0
+
+        def fail_on_failed_status_commit() -> None:
+            nonlocal commit_count
+            commit_count += 1
+            # Commit 1 = PENDING, Commit 2 = PROCESSING, Commit 3 = FAILED (fails!)
+            if commit_count >= 3:
+                raise OperationalError("UPDATE documents", {}, Exception("db unavailable"))
+            real_commit()
+
+        session.commit = fail_on_failed_status_commit  # type: ignore[method-assign]
+        with pytest.raises(NoExtractableTextError):
+            service.ingest_pdf(session, io.BytesIO(pdf_bytes), "keep_on_db_fail.pdf")
+
+    # Because FAILED status could not be committed, the stored PDF MUST be retained!
+    stored_files = list(upload_dir.glob("*.pdf"))
+    assert len(stored_files) == 1
+    with session_factory() as session:
+        docs = session.scalars(select(Document)).all()
+        assert len(docs) == 1
+        assert docs[0].status is DocumentStatus.PROCESSING
+        assert docs[0].stored_filename == stored_files[0].name
+
+
+def test_filesystem_cleanup_error_does_not_mask_original_ingestion_exception(
+    session_factory: sessionmaker[Session],
+    upload_dir: Path,
+) -> None:
+    pdf_bytes = _build_pdf_bytes([None])  # Triggers NoExtractableTextError
+    storage = PDFStorageService(
+        upload_dir=upload_dir,
+        max_upload_size_bytes=1024 * 1024,
+        project_root=upload_dir.parents[1],
+    )
+    storage.delete_file = MagicMock(  # type: ignore[method-assign]
+        side_effect=PermissionError("simulated locked file during delete")
+    )
+    service = DocumentIngestionService(storage=storage, extractor=PyMuPDFExtractor())
+
+    with session_factory() as session:
+        with pytest.raises(NoExtractableTextError) as exc_info:
+            service.ingest_pdf(session, io.BytesIO(pdf_bytes), "delete_fail.pdf")
+
+    # Original NoExtractableTextError was preserved (not masked by PermissionError)
+    assert exc_info.value.document_id is not None
+    storage.delete_file.assert_called_once()
+    with session_factory() as session:
+        doc = session.get(Document, exc_info.value.document_id)
+        assert doc is not None
+        assert doc.status is DocumentStatus.FAILED
+        assert doc.storage_path.startswith("data/uploads/")
