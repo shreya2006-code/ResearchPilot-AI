@@ -15,6 +15,13 @@ from app.rag.embeddings import (
     SentenceTransformerEmbeddingProvider,
     validate_embedding_vectors,
 )
+from app.rag.reranker import (
+    DEFAULT_RERANKER_MODEL,
+    CrossEncoderReranker,
+    RerankerProtocol,
+    RerankingError,
+    validate_rerank_scores,
+)
 from app.rag.retrieval_types import (
     HybridSearchHit,
     PageProvenance,
@@ -29,6 +36,8 @@ from app.rag.semantic_retriever import MAX_HNSW_EF_SEARCH, SemanticRetriever
 __all__ = [
     "BM25Retriever",
     "ChunkPageSpan",
+    "CrossEncoderReranker",
+    "DEFAULT_RERANKER_MODEL",
     "DEFAULT_RRF_K",
     "EmbeddingGenerationError",
     "EmbeddingProvider",
@@ -38,6 +47,8 @@ __all__ = [
     "PageProvenance",
     "PageTextInput",
     "RankedChunk",
+    "RerankerProtocol",
+    "RerankingError",
     "RetrievalMode",
     "RetrievalSource",
     "RetrievedChunk",
@@ -49,4 +60,5 @@ __all__ = [
     "reciprocal_rank_fusion",
     "tokenize_scientific_text",
     "validate_embedding_vectors",
+    "validate_rerank_scores",
 ]

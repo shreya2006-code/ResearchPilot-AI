@@ -31,6 +31,7 @@ from app.services.model_registry import (
     clear_model_registry,
     get_shared_bm25_retriever,
     get_shared_embedding_provider,
+    get_shared_reranker,
     get_shared_tokenizer,
 )
 from app.services.pdf_extractor import (
@@ -74,6 +75,7 @@ __all__ = [
     "clear_model_registry",
     "get_shared_bm25_retriever",
     "get_shared_embedding_provider",
+    "get_shared_reranker",
     "get_shared_tokenizer",
     "sanitize_original_filename",
 ]

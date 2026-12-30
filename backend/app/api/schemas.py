@@ -58,6 +58,14 @@ class RetrievalSearchRequest(BaseModel):
         default="hybrid",
         description="Retrieval strategy: 'hybrid', 'semantic', or 'bm25'.",
     )
+    rerank: bool | None = Field(
+        default=None,
+        description=(
+            "Optional override to enable or disable cross-encoder reranking. "
+            "Defaults to server configuration in hybrid mode (disabled by default) "
+            "and disabled in semantic/bm25 modes."
+        ),
+    )
 
     @field_validator("query")
     @classmethod
@@ -74,6 +82,13 @@ class RetrievalSearchRequest(BaseModel):
     def _reject_boolean_top_k(cls, value: object) -> object:
         if isinstance(value, bool):
             raise ValueError("top_k must be a positive integer.")
+        return value
+
+    @field_validator("rerank", mode="before")
+    @classmethod
+    def _validate_strict_bool_rerank(cls, value: object) -> object:
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("rerank must be a boolean or null.")
         return value
 
     @field_validator("document_ids")
@@ -118,6 +133,8 @@ class RetrievalHitResponse(BaseModel):
     semantic_score: float | None = None
     bm25_rank: int | None = None
     bm25_score: float | None = None
+    rerank_rank: int | None = None
+    rerank_score: float | None = None
 
 
 class RetrievalSearchResponse(BaseModel):
@@ -127,6 +144,21 @@ class RetrievalSearchResponse(BaseModel):
     mode: RetrievalMode
     top_k: int
     total_results: int
+    reranked: bool = Field(
+        default=False,
+        description=(
+            "True only when cross-encoder reranking executed and scored at least "
+            "one candidate chunk; False when reranking was disabled or no "
+            "candidates matched."
+        ),
+    )
+    rerank_model: str | None = Field(
+        default=None,
+        description=(
+            "Identifier of the cross-encoder model used when reranked is True; "
+            "null when reranked is False."
+        ),
+    )
     results: list[RetrievalHitResponse]
 
 

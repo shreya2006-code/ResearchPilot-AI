@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -71,6 +71,30 @@ class Settings(BaseSettings):
     retrieval_rrf_k: int = Field(default=60, ge=1)
     retrieval_hnsw_ef_search: int = Field(default=64, ge=1, le=1000)
 
+    # Cross-encoder reranking settings (disabled by default for baseline evaluation)
+    reranker_enabled: bool = False
+    reranker_model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_batch_size: int = Field(default=16, ge=1)
+    reranker_max_length: int = Field(default=512, ge=1, le=512)
+    reranker_candidate_limit: int = Field(default=20, ge=1, le=200)
+    reranker_device: str | None = None
+
+    @field_validator("reranker_model_name")
+    @classmethod
+    def _normalize_reranker_model_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("reranker_model_name must not be empty.")
+        return cleaned
+
+    @field_validator("reranker_device")
+    @classmethod
+    def _normalize_reranker_device(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
     @model_validator(mode="after")
     def _validate_chunking_and_embedding_limits(self) -> Self:
         if self.chunk_overlap_tokens >= self.chunk_target_tokens:
@@ -88,6 +112,14 @@ class Settings(BaseSettings):
         if self.retrieval_default_top_k > self.retrieval_max_top_k:
             raise ValueError(
                 "retrieval_default_top_k must not exceed retrieval_max_top_k."
+            )
+        if (
+            self.reranker_enabled
+            and self.retrieval_default_top_k > self.reranker_candidate_limit
+        ):
+            raise ValueError(
+                "retrieval_default_top_k must not exceed reranker_candidate_limit "
+                "when reranker_enabled is True."
             )
         return self
 

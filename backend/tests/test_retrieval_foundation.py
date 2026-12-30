@@ -25,6 +25,7 @@ from app.services.exceptions import (
 from app.services.model_registry import (
     clear_model_registry,
     get_shared_embedding_provider,
+    get_shared_reranker,
     get_shared_tokenizer,
 )
 
@@ -70,6 +71,14 @@ def test_retrieval_settings_defaults() -> None:
     assert settings.retrieval_rrf_k == 60
     assert settings.retrieval_hnsw_ef_search == 64
 
+    # Cross-encoder reranking defaults (disabled by default for baseline retrieval)
+    assert settings.reranker_enabled is False
+    assert settings.reranker_model_name == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    assert settings.reranker_batch_size == 16
+    assert settings.reranker_max_length == 512
+    assert settings.reranker_candidate_limit == 20
+    assert settings.reranker_device is None
+
 
 @pytest.mark.parametrize(
     "invalid_kwargs",
@@ -81,13 +90,99 @@ def test_retrieval_settings_defaults() -> None:
         {"retrieval_rrf_k": 0},
         {"retrieval_hnsw_ef_search": 0},
         {"retrieval_hnsw_ef_search": 1001},
+        {"reranker_model_name": ""},
+        {"reranker_model_name": "   "},
+        {"reranker_batch_size": 0},
+        {"reranker_max_length": 0},
+        {"reranker_max_length": 513},
+        {"reranker_candidate_limit": 0},
+        {"reranker_candidate_limit": 201},
     ],
 )
 def test_retrieval_settings_validation_rejects_invalid_values(
-    invalid_kwargs: dict[str, int],
+    invalid_kwargs: dict[str, object],
 ) -> None:
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, **invalid_kwargs)
+        Settings(_env_file=None, **invalid_kwargs)  # type: ignore[arg-type]
+
+
+def test_reranker_enabled_validates_default_top_k_against_candidate_limit() -> None:
+    # 1. Reranking enabled with default_top_k <= reranker_candidate_limit: accepted
+    within_limit = Settings(
+        _env_file=None,
+        reranker_enabled=True,
+        retrieval_default_top_k=20,
+        retrieval_max_top_k=50,
+        reranker_candidate_limit=20,
+    )
+    assert within_limit.reranker_enabled is True
+    assert within_limit.retrieval_default_top_k == 20
+    # 4. retrieval_max_top_k > reranker_candidate_limit remains accepted when enabled
+    assert within_limit.retrieval_max_top_k == 50
+
+    # 2. Reranking enabled with default_top_k > reranker_candidate_limit: rejected
+    with pytest.raises(ValidationError, match="reranker_candidate_limit"):
+        Settings(
+            _env_file=None,
+            reranker_enabled=True,
+            retrieval_default_top_k=21,
+            retrieval_max_top_k=50,
+            reranker_candidate_limit=20,
+        )
+
+    # 3. Reranking disabled with default_top_k > reranker_candidate_limit: accepted
+    disabled_above_limit = Settings(
+        _env_file=None,
+        reranker_enabled=False,
+        retrieval_default_top_k=30,
+        retrieval_max_top_k=50,
+        reranker_candidate_limit=20,
+    )
+    assert disabled_above_limit.reranker_enabled is False
+    assert disabled_above_limit.retrieval_default_top_k == 30
+    assert disabled_above_limit.retrieval_max_top_k == 50
+
+
+def test_reranker_settings_normalize_whitespace_and_registry_cache_keys() -> None:
+    clear_model_registry()
+    try:
+        from app.api.retrieval import get_hybrid_retrieval_service
+
+        blank_device_settings = Settings(
+            _env_file=None,
+            reranker_model_name="  cross-encoder/ms-marco-MiniLM-L-6-v2  ",
+            reranker_device="   ",
+        )
+        empty_device_settings = Settings(
+            _env_file=None,
+            reranker_model_name="cross-encoder/ms-marco-MiniLM-L-6-v2",
+            reranker_device="",
+        )
+        none_device_settings = Settings(_env_file=None, reranker_device=None)
+        cpu_device_settings = Settings(_env_file=None, reranker_device="  cpu  ")
+
+        assert blank_device_settings.reranker_model_name == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+        assert blank_device_settings.reranker_device is None
+        assert empty_device_settings.reranker_device is None
+        assert cpu_device_settings.reranker_device == "cpu"
+
+        r_blank = get_shared_reranker(blank_device_settings)
+        r_empty = get_shared_reranker(empty_device_settings)
+        r_none = get_shared_reranker(none_device_settings)
+        r_cpu = get_shared_reranker(cpu_device_settings)
+
+        # Normalized settings share a single cached CrossEncoderReranker instance
+        assert r_blank is r_empty
+        assert r_blank is r_none
+        assert r_cpu is not r_none
+        assert r_blank.is_loaded is False
+        assert r_cpu.device == "cpu"
+
+        # Service construction succeeds cleanly with blank RERANKER_DEVICE from .env
+        service = get_hybrid_retrieval_service(empty_device_settings)
+        assert service._reranker is r_none
+    finally:
+        clear_model_registry()
 
 
 # --- Shared model registry tests ---
@@ -130,12 +225,26 @@ def test_shared_model_registry_is_thread_safe_under_concurrent_access() -> None:
             tokenizer_futures = [
                 pool.submit(get_shared_tokenizer, settings) for _ in range(24)
             ]
+            reranker_futures = [
+                pool.submit(get_shared_reranker, settings) for _ in range(24)
+            ]
             embedders = [f.result() for f in embedder_futures]
             tokenizers = [f.result() for f in tokenizer_futures]
+            rerankers = [f.result() for f in reranker_futures]
 
         assert len({id(e) for e in embedders}) == 1
         assert len({id(t) for t in tokenizers}) == 1
+        assert len({id(r) for r in rerankers}) == 1
         assert embedders[0].is_loaded is False
+        assert rerankers[0].is_loaded is False
+        assert rerankers[0].model_name == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+        alt_settings = Settings(_env_file=None, reranker_batch_size=8)
+        alt_reranker = get_shared_reranker(alt_settings)
+        assert alt_reranker is not rerankers[0]
+
+        clear_model_registry()
+        assert get_shared_reranker(settings) is not rerankers[0]
     finally:
         clear_model_registry()
 
@@ -282,6 +391,59 @@ def test_hybrid_search_hit_construction_and_validation() -> None:
             rrf_score=0.01,
             semantic_rank=1,
             semantic_score=float("inf"),
+        )
+
+    # Optional rerank metadata validation (negative logits permitted)
+    reranked_hit = HybridSearchHit(
+        chunk=chunk,
+        rank=1,
+        rrf_score=0.03,
+        semantic_rank=2,
+        semantic_score=0.81,
+        rerank_rank=1,
+        rerank_score=-2.45,
+    )
+    assert reranked_hit.rerank_rank == 1
+    assert reranked_hit.rerank_score == -2.45
+
+    with pytest.raises(ValueError, match="rerank_rank and rerank_score"):
+        HybridSearchHit(
+            chunk=chunk,
+            rank=1,
+            rrf_score=0.03,
+            semantic_rank=1,
+            semantic_score=0.8,
+            rerank_rank=1,
+        )
+    with pytest.raises(ValueError, match="rerank_rank"):
+        HybridSearchHit(
+            chunk=chunk,
+            rank=1,
+            rrf_score=0.03,
+            semantic_rank=1,
+            semantic_score=0.8,
+            rerank_rank=True,  # type: ignore[arg-type]
+            rerank_score=1.0,
+        )
+    with pytest.raises(ValueError, match="rerank_score"):
+        HybridSearchHit(
+            chunk=chunk,
+            rank=1,
+            rrf_score=0.03,
+            semantic_rank=1,
+            semantic_score=0.8,
+            rerank_rank=1,
+            rerank_score=float("nan"),
+        )
+    with pytest.raises(ValueError, match="rerank_score"):
+        HybridSearchHit(
+            chunk=chunk,
+            rank=1,
+            rrf_score=0.03,
+            semantic_rank=1,
+            semantic_score=0.8,
+            rerank_rank=1,
+            rerank_score=False,  # type: ignore[arg-type]
         )
 
 

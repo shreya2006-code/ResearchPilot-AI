@@ -1,8 +1,9 @@
-"""Process-wide, thread-safe lazy registry for shared tokenizer, embedder, and BM25 index.
+"""Process-wide, thread-safe lazy registry for shared NLP models and BM25 index.
 
 Ensures indexing and retrieval share a single lazy-initialized instance of
-``BAAI/bge-small-en-v1.5`` (and its fast tokenizer) plus a shared in-memory
-``BM25Retriever`` corpus cache per process.
+``BAAI/bge-small-en-v1.5`` (and its fast tokenizer), a shared in-memory
+``BM25Retriever`` corpus cache, and a shared lazy ``CrossEncoderReranker``
+per process.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from app.rag.embeddings import SentenceTransformerEmbeddingProvider
 
 if TYPE_CHECKING:
     from app.rag.bm25_retriever import BM25Retriever
+    from app.rag.reranker import CrossEncoderReranker
 
 _registry_lock = threading.Lock()
 _tokenizers: dict[str, HuggingFaceTokenizer] = {}
@@ -24,6 +26,7 @@ _embedding_providers: dict[
     SentenceTransformerEmbeddingProvider,
 ] = {}
 _bm25_retrievers: dict[tuple[float, float], BM25Retriever] = {}
+_rerankers: dict[tuple[str, int, int, str | None], CrossEncoderReranker] = {}
 
 
 def get_shared_tokenizer(settings: Settings | None = None) -> HuggingFaceTokenizer:
@@ -99,9 +102,49 @@ def get_shared_bm25_retriever(*, k1: float = 1.5, b: float = 0.75) -> BM25Retrie
         return cached
 
 
+def get_shared_reranker(settings: Settings | None = None) -> CrossEncoderReranker:
+    """Return the process-shared lazy CrossEncoderReranker for the configured model.
+
+    Creates only a lightweight wrapper; cross-encoder weights are not loaded
+    until the first non-empty ``rerank()`` invocation.
+    """
+    resolved = settings if settings is not None else get_settings()
+    model_name = resolved.reranker_model_name.strip()
+    device = (
+        resolved.reranker_device.strip() or None
+        if resolved.reranker_device is not None
+        else None
+    )
+    key = (
+        model_name,
+        resolved.reranker_batch_size,
+        resolved.reranker_max_length,
+        device,
+    )
+
+    cached = _rerankers.get(key)
+    if cached is not None:
+        return cached
+
+    with _registry_lock:
+        cached = _rerankers.get(key)
+        if cached is None:
+            from app.rag.reranker import CrossEncoderReranker
+
+            cached = CrossEncoderReranker(
+                model_name=model_name,
+                batch_size=resolved.reranker_batch_size,
+                max_length=resolved.reranker_max_length,
+                device=device,
+            )
+            _rerankers[key] = cached
+        return cached
+
+
 def clear_model_registry() -> None:
-    """Clear all cached tokenizer, embedding provider, and BM25 retriever instances."""
+    """Clear all cached tokenizer, embedding provider, BM25, and reranker instances."""
     with _registry_lock:
         _tokenizers.clear()
         _embedding_providers.clear()
         _bm25_retrievers.clear()
+        _rerankers.clear()

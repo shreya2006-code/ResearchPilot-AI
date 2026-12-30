@@ -11,6 +11,7 @@ from typing import Protocol
 
 from sqlalchemy.orm import Session
 
+from app.rag.reranker import RerankerProtocol, RerankingError
 from app.rag.retrieval_types import (
     HybridSearchHit,
     RankedChunk,
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 MAX_QUERY_LENGTH = 2000
 MAX_CANDIDATE_K = 200
+DEFAULT_RERANK_CANDIDATE_LIMIT = 20
 _VALID_MODES = frozenset({"hybrid", "semantic", "bm25"})
 
 
@@ -49,14 +51,16 @@ class HybridSearchResult:
     top_k: int
     total_results: int
     hits: tuple[HybridSearchHit, ...]
+    reranked: bool = False
+    rerank_model: str | None = None
 
 
 class HybridRetrievalService:
-    """Orchestrates semantic retrieval, BM25 keyword retrieval, and RRF fusion.
+    """Orchestrates semantic retrieval, BM25 keyword retrieval, RRF fusion, and optional reranking.
 
     Runs both retrievers sequentially when using a single SQLAlchemy ``Session``
     (sessions are not thread-safe) and never silently degrades to another mode
-    if a required retriever fails.
+    or unreranked baseline if a required retrieval or reranking stage fails.
     """
 
     def __init__(
@@ -64,6 +68,9 @@ class HybridRetrievalService:
         *,
         semantic_retriever: RetrieverProtocol,
         bm25_retriever: RetrieverProtocol,
+        reranker: RerankerProtocol | None = None,
+        rerank_enabled_by_default: bool = False,
+        rerank_candidate_limit: int = DEFAULT_RERANK_CANDIDATE_LIMIT,
         default_top_k: int = 10,
         max_top_k: int = 50,
         candidate_multiplier: int = 3,
@@ -72,6 +79,18 @@ class HybridRetrievalService:
         semantic_weight: float = 1.0,
         bm25_weight: float = 1.0,
     ) -> None:
+        if not isinstance(rerank_enabled_by_default, bool):
+            raise ValueError("rerank_enabled_by_default must be a boolean.")
+        if rerank_enabled_by_default and reranker is None:
+            raise ValueError(
+                "reranker must be provided when rerank_enabled_by_default is True."
+            )
+        if (
+            isinstance(rerank_candidate_limit, bool)
+            or not isinstance(rerank_candidate_limit, int)
+            or rerank_candidate_limit < 1
+        ):
+            raise ValueError("rerank_candidate_limit must be an integer >= 1.")
         if isinstance(default_top_k, bool) or not isinstance(default_top_k, int) or default_top_k < 1:
             raise ValueError("default_top_k must be an integer >= 1.")
         if isinstance(max_top_k, bool) or not isinstance(max_top_k, int) or max_top_k < default_top_k:
@@ -111,6 +130,9 @@ class HybridRetrievalService:
 
         self._semantic_retriever = semantic_retriever
         self._bm25_retriever = bm25_retriever
+        self._reranker = reranker
+        self._rerank_enabled_by_default = rerank_enabled_by_default
+        self._rerank_candidate_limit = rerank_candidate_limit
         self._default_top_k = default_top_k
         self._max_top_k = max_top_k
         self._candidate_multiplier = candidate_multiplier
@@ -127,19 +149,41 @@ class HybridRetrievalService:
         top_k: int | None = None,
         document_ids: Sequence[uuid.UUID] | None = None,
         mode: RetrievalMode = "hybrid",
+        rerank: bool | None = None,
     ) -> HybridSearchResult:
-        """Execute hybrid, semantic-only, or BM25-only retrieval over indexed chunks."""
+        """Execute hybrid, semantic-only, or BM25-only retrieval with optional reranking."""
         cleaned_query = self._validate_query(query)
         effective_top_k = self._validate_top_k(top_k)
         validated_mode = self._validate_mode(mode)
         validated_doc_ids = self._validate_document_ids(document_ids)
+        should_rerank = self._resolve_rerank(mode=validated_mode, rerank=rerank)
+
+        effective_rerank_limit = min(
+            self._rerank_candidate_limit,
+            self._max_candidate_k,
+        )
+        if should_rerank:
+            if effective_top_k > effective_rerank_limit:
+                raise InvalidQueryError(
+                    f"top_k ({effective_top_k}) must not exceed the configured "
+                    f"reranker candidate limit ({effective_rerank_limit}) when reranking is enabled."
+                )
+            if self._reranker is None:
+                raise RetrievalError(
+                    "Cross-encoder reranking was requested, but no reranker is configured."
+                )
+
+        # When reranking is active, retrieve and fuse an expanded candidate pool
+        # strictly bounded by min(rerank_candidate_limit, max_candidate_k) before
+        # scoring with the cross-encoder and truncating to effective_top_k.
+        rerank_pool_k = effective_rerank_limit if should_rerank else effective_top_k
 
         semantic_hits: list[RankedChunk] = []
         bm25_hits: list[RankedChunk] = []
 
         if validated_mode == "hybrid":
             candidate_k = min(
-                effective_top_k * self._candidate_multiplier,
+                max(effective_top_k * self._candidate_multiplier, rerank_pool_k),
                 self._max_candidate_k,
             )
             # Execute sequentially on the single SQLAlchemy Session.
@@ -159,14 +203,14 @@ class HybridRetrievalService:
             semantic_hits = self._semantic_retriever.search(
                 session,
                 cleaned_query,
-                top_k=effective_top_k,
+                top_k=rerank_pool_k,
                 document_ids=validated_doc_ids,
             )
         else:
             bm25_hits = self._bm25_retriever.search(
                 session,
                 cleaned_query,
-                top_k=effective_top_k,
+                top_k=rerank_pool_k,
                 document_ids=validated_doc_ids,
             )
 
@@ -177,7 +221,7 @@ class HybridRetrievalService:
                 k=self._rrf_k,
                 semantic_weight=self._semantic_weight,
                 bm25_weight=self._bm25_weight,
-                top_k=effective_top_k,
+                top_k=rerank_pool_k,
             )
         except ValueError as exc:
             logger.error(
@@ -188,13 +232,63 @@ class HybridRetrievalService:
                 "Failed to combine retrieval results due to inconsistent chunk metadata."
             ) from exc
 
+        final_hits = fused_hits
+        reranked = False
+        rerank_model: str | None = None
+
+        if should_rerank and fused_hits:
+            reranker = self._reranker
+            if reranker is None:
+                raise RetrievalError(
+                    "Cross-encoder reranking was requested, but no reranker is configured."
+                )
+            try:
+                final_hits = reranker.rerank(
+                    cleaned_query,
+                    fused_hits,
+                    top_k=effective_top_k,
+                )
+            except RerankingError as exc:
+                logger.error(
+                    "Cross-encoder reranking failed (%s).",
+                    type(exc).__name__,
+                )
+                raise RetrievalError(
+                    "Failed to rerank retrieval candidates."
+                ) from exc
+            except Exception as exc:
+                logger.error(
+                    "Unexpected error during cross-encoder reranking (%s).",
+                    type(exc).__name__,
+                )
+                raise RetrievalError(
+                    "Failed to rerank retrieval candidates."
+                ) from exc
+
+            reranked = True
+            rerank_model = reranker.model_name
+
         return HybridSearchResult(
             query=cleaned_query,
             mode=validated_mode,
             top_k=effective_top_k,
-            total_results=len(fused_hits),
-            hits=tuple(fused_hits),
+            total_results=len(final_hits),
+            hits=tuple(final_hits),
+            reranked=reranked,
+            rerank_model=rerank_model,
         )
+
+    def _resolve_rerank(
+        self,
+        *,
+        mode: RetrievalMode,
+        rerank: bool | None,
+    ) -> bool:
+        if rerank is None:
+            return self._rerank_enabled_by_default if mode == "hybrid" else False
+        if not isinstance(rerank, bool):
+            raise InvalidQueryError("rerank must be a boolean or null.")
+        return rerank
 
     @staticmethod
     def _validate_query(query: str) -> str:

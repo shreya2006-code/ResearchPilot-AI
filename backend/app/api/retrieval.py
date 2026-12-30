@@ -22,6 +22,7 @@ from app.services.hybrid_retrieval import MAX_CANDIDATE_K, HybridRetrievalServic
 from app.services.model_registry import (
     get_shared_bm25_retriever,
     get_shared_embedding_provider,
+    get_shared_reranker,
 )
 
 router = APIRouter(prefix="/api/v1/retrieval", tags=["retrieval"])
@@ -32,8 +33,9 @@ def get_hybrid_retrieval_service(
 ) -> HybridRetrievalService:
     """Build a HybridRetrievalService backed by process-shared lazy dependencies.
 
-    The embedding provider is lazy-initialized, so BM25-only requests never load
-    embedding model weights while still sharing a single provider per process.
+    Both the embedding provider and cross-encoder reranker are lazy-initialized,
+    so baseline, semantic-only, and BM25-only requests never load unused model
+    weights while sharing singletons per process when enabled.
     """
     embedding_provider = get_shared_embedding_provider(settings)
     semantic_retriever = SemanticRetriever(
@@ -41,13 +43,21 @@ def get_hybrid_retrieval_service(
         hnsw_ef_search=settings.retrieval_hnsw_ef_search,
     )
     bm25_retriever = get_shared_bm25_retriever()
+    reranker = get_shared_reranker(settings)
     return HybridRetrievalService(
         semantic_retriever=semantic_retriever,
         bm25_retriever=bm25_retriever,
+        reranker=reranker,
+        rerank_enabled_by_default=settings.reranker_enabled,
+        rerank_candidate_limit=settings.reranker_candidate_limit,
         default_top_k=settings.retrieval_default_top_k,
         max_top_k=settings.retrieval_max_top_k,
         candidate_multiplier=settings.retrieval_candidate_multiplier,
-        max_candidate_k=max(MAX_CANDIDATE_K, settings.retrieval_max_top_k),
+        max_candidate_k=max(
+            MAX_CANDIDATE_K,
+            settings.retrieval_max_top_k,
+            settings.reranker_candidate_limit,
+        ),
         rrf_k=settings.retrieval_rrf_k,
     )
 
@@ -100,6 +110,7 @@ async def search_documents(
             top_k=payload.top_k,
             document_ids=payload.document_ids,
             mode=payload.mode,
+            rerank=payload.rerank,
         )
     except InvalidQueryError as exc:
         return _error_response(
@@ -119,6 +130,8 @@ async def search_documents(
         mode=result.mode,
         top_k=result.top_k,
         total_results=result.total_results,
+        reranked=result.reranked,
+        rerank_model=result.rerank_model,
         results=[
             RetrievalHitResponse(
                 rank=hit.rank,
@@ -144,6 +157,8 @@ async def search_documents(
                 semantic_score=hit.semantic_score,
                 bm25_rank=hit.bm25_rank,
                 bm25_score=hit.bm25_score,
+                rerank_rank=hit.rerank_rank,
+                rerank_score=hit.rerank_score,
             )
             for hit in result.hits
         ],

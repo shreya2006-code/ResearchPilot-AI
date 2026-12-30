@@ -96,7 +96,7 @@ class RankedChunk:
 
 @dataclass(frozen=True, slots=True)
 class HybridSearchHit:
-    """Fused search result preserving RRF score alongside semantic and BM25 rankings."""
+    """Fused search result preserving RRF, retriever, and optional rerank metadata."""
 
     chunk: RetrievedChunk
     rank: int
@@ -105,6 +105,8 @@ class HybridSearchHit:
     semantic_score: float | None = None
     bm25_rank: int | None = None
     bm25_score: float | None = None
+    rerank_rank: int | None = None
+    rerank_score: float | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.rank, bool) or not isinstance(self.rank, int) or self.rank < 1:
@@ -124,6 +126,10 @@ class HybridSearchHit:
         if (self.bm25_rank is None) != (self.bm25_score is None):
             raise ValueError(
                 "bm25_rank and bm25_score must either both be set or both be None."
+            )
+        if (self.rerank_rank is None) != (self.rerank_score is None):
+            raise ValueError(
+                "rerank_rank and rerank_score must either both be set or both be None."
             )
         if self.semantic_rank is None and self.bm25_rank is None:
             raise ValueError(
@@ -154,3 +160,15 @@ class HybridSearchHit:
             or not math.isfinite(self.bm25_score)
         ):
             raise ValueError("bm25_score must be a finite float.")
+        if self.rerank_rank is not None and (
+            isinstance(self.rerank_rank, bool)
+            or not isinstance(self.rerank_rank, int)
+            or self.rerank_rank < 1
+        ):
+            raise ValueError("rerank_rank must be an integer at least 1.")
+        if self.rerank_score is not None and (
+            isinstance(self.rerank_score, bool)
+            or not isinstance(self.rerank_score, (int, float))
+            or not math.isfinite(self.rerank_score)
+        ):
+            raise ValueError("rerank_score must be a finite float.")
