@@ -118,6 +118,7 @@ class SentenceTransformerEmbeddingProvider:
         self._model_loader = model_loader
         self._model: Any | None = None
         self._lock = threading.Lock()
+        self._inference_lock = threading.Lock()
 
         if query_instruction is not None:
             self._query_instruction = query_instruction
@@ -191,13 +192,14 @@ class SentenceTransformerEmbeddingProvider:
 
         model = self._get_model()
         try:
-            raw_vectors = model.encode(
-                payload,
-                batch_size=self._batch_size,
-                normalize_embeddings=self._normalize_embeddings,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
+            with self._inference_lock:
+                raw_vectors = model.encode(
+                    payload,
+                    batch_size=self._batch_size,
+                    normalize_embeddings=self._normalize_embeddings,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                )
         except EmbeddingGenerationError:
             raise
         except Exception as exc:

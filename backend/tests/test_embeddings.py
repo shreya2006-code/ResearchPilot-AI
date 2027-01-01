@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -177,3 +180,103 @@ def test_provider_rejects_model_dimension_mismatch_and_blank_inputs() -> None:
         valid_provider.embed_texts(["   "])
     with pytest.raises(EmbeddingGenerationError, match="empty"):
         valid_provider.embed_query("   ")
+
+
+def test_embedding_provider_serializes_concurrent_encode_calls_across_threads() -> None:
+    """Concurrent embed_texts() and embed_query() calls must never overlap inside encode()."""
+
+    class OverlapDetectingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, dimension: int = 384) -> None:
+            super().__init__(dimension=dimension)
+            self._probe_lock = threading.Lock()
+            self._active_calls = 0
+            self.max_concurrent_calls = 0
+            self.overlap_detected = False
+
+        def encode(
+            self,
+            sentences: list[str],
+            *,
+            batch_size: int = 32,
+            normalize_embeddings: bool = True,
+            show_progress_bar: bool = False,
+            convert_to_numpy: bool = True,
+        ) -> np.ndarray:
+            with self._probe_lock:
+                self._active_calls += 1
+                if self._active_calls > self.max_concurrent_calls:
+                    self.max_concurrent_calls = self._active_calls
+                if self._active_calls > 1:
+                    self.overlap_detected = True
+            try:
+                # Hold encode() briefly so unprotected threads would reliably overlap.
+                time.sleep(0.015)
+                return super().encode(
+                    sentences,
+                    batch_size=batch_size,
+                    normalize_embeddings=normalize_embeddings,
+                    show_progress_bar=show_progress_bar,
+                    convert_to_numpy=convert_to_numpy,
+                )
+            finally:
+                with self._probe_lock:
+                    self._active_calls -= 1
+
+    load_count = 0
+    load_lock = threading.Lock()
+    fake_model = OverlapDetectingSentenceTransformer(dimension=384)
+
+    def loader() -> OverlapDetectingSentenceTransformer:
+        nonlocal load_count
+        time.sleep(0.01)
+        with load_lock:
+            load_count += 1
+        return fake_model
+
+    provider = SentenceTransformerEmbeddingProvider(
+        model_name="BAAI/bge-small-en-v1.5",
+        dimension=384,
+        batch_size=32,
+        normalize_embeddings=True,
+        model_loader=loader,
+    )
+
+    worker_count = 8
+    barrier = threading.Barrier(worker_count)
+
+    def worker(idx: int) -> tuple[str, list[float]]:
+        barrier.wait()
+        if idx % 2 == 0:
+            text = f"Passage content number {idx}"
+            vectors = provider.embed_texts([text])
+            assert len(vectors) == 1
+            return ("text", vectors[0])
+        query = f"Query number {idx}"
+        vec = provider.embed_query(query)
+        return ("query", vec)
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        results = list(pool.map(worker, range(worker_count)))
+
+    assert load_count == 1
+    assert fake_model.overlap_detected is False
+    assert fake_model.max_concurrent_calls == 1
+    assert len(fake_model.calls) == worker_count
+
+    for idx, (kind, vec) in enumerate(results):
+        assert len(vec) == 384
+        norm = math.sqrt(sum(v * v for v in vec))
+        assert math.isclose(norm, 1.0, rel_tol=1e-5)
+        expected_text = (
+            f"Passage content number {idx}"
+            if kind == "text"
+            else f"{BGE_V15_QUERY_INSTRUCTION}Query number {idx}"
+        )
+        expected_vec = FakeSentenceTransformer(384).encode(
+            [expected_text],
+            normalize_embeddings=True,
+        )[0].tolist()
+        assert all(
+            math.isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-6)
+            for actual, expected in zip(vec, expected_vec, strict=True)
+        )
