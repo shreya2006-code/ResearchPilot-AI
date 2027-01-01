@@ -13,6 +13,9 @@ from app.models import DocumentStatus
 from app.rag.retrieval_types import RetrievalMode
 
 
+IndexingStatus = Literal["skipped", "indexed", "failed"]
+
+
 class DocumentUploadResponse(BaseModel):
     """Structured response returned after successful PDF upload and extraction."""
 
@@ -26,6 +29,12 @@ class DocumentUploadResponse(BaseModel):
     content_type: str
     sha256_hash: str
     created_at: datetime
+    is_indexed: bool = False
+    indexing_status: IndexingStatus = "skipped"
+    chunk_count: int = 0
+    total_tokens: int = 0
+    embedding_model: str | None = None
+    indexing_error: str | None = None
 
 
 class DocumentIndexResponse(BaseModel):
@@ -38,6 +47,42 @@ class DocumentIndexResponse(BaseModel):
     embedding_model: str
     embedding_dimension: int
     reindexed: bool
+
+
+class DocumentDetailResponse(BaseModel):
+    """Document metadata combined with indexing readiness and chunk summary."""
+
+    id: uuid.UUID
+    original_filename: str
+    status: DocumentStatus
+    page_count: int | None
+    file_size_bytes: int
+    content_type: str
+    sha256_hash: str
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    is_indexed: bool
+    chunk_count: int
+    total_tokens: int
+    embedding_model: str | None = None
+
+
+class DocumentListResponse(BaseModel):
+    """Paginated list of documents returned by GET /api/v1/documents."""
+
+    items: list[DocumentDetailResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class DocumentDeleteResponse(BaseModel):
+    """Structured confirmation returned by DELETE /api/v1/documents/{document_id}."""
+
+    document_id: uuid.UUID
+    original_filename: str
+    status: Literal["deleted"] = "deleted"
 
 
 class RetrievalSearchRequest(BaseModel):

@@ -507,3 +507,186 @@ def test_postgresql_semantic_retriever_cosine_distance_filtering_and_provenance(
                 transaction.rollback()
     finally:
         engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    os.getenv("RUN_PGVECTOR_INTEGRATION_TESTS") != "1",
+    reason="Set RUN_PGVECTOR_INTEGRATION_TESTS=1 to run live PostgreSQL concurrency tests.",
+)
+def test_postgresql_multi_connection_concurrent_indexing_and_delete(tmp_path) -> None:
+    """Verify PostgreSQL FOR UPDATE serialization across independent connections/workers."""
+    import re
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.rag.chunker import TokenAwareChunker
+    from app.services.concurrency import DocumentLockManager
+    from app.services.document_indexing import DocumentIndexingService
+    from app.services.document_management import DocumentManagementService
+    from app.services.exceptions import DocumentNotFoundError
+    from app.services.storage import PDFStorageService
+
+    word_re = re.compile(r"\S+")
+
+    class _SimpleTokenizer:
+        def count_tokens(self, value: str) -> int:
+            return len(word_re.findall(value))
+
+        def split_by_tokens(self, value: str, max_tokens: int) -> list[tuple[str, int, int]]:
+            matches = list(word_re.finditer(value))
+            return [
+                (
+                    value[matches[i].start() : matches[min(i + max_tokens, len(matches)) - 1].end()],
+                    matches[i].start(),
+                    matches[min(i + max_tokens, len(matches)) - 1].end(),
+                )
+                for i in range(0, len(matches), max_tokens)
+            ]
+
+        def tail_by_tokens(self, value: str, max_tokens: int) -> tuple[str, int, int] | None:
+            matches = list(word_re.finditer(value))
+            if not matches:
+                return None
+            window = matches[-max_tokens:]
+            return (value[window[0].start() : window[-1].end()], window[0].start(), window[-1].end())
+
+    class _FixedEmbedder:
+        model_name = "BAAI/bge-small-en-v1.5"
+        dimension = EMBEDDING_DIMENSION
+
+        def __init__(self, hook=None) -> None:
+            self._hook = hook
+
+        def embed_texts(self, texts):
+            if self._hook is not None:
+                self._hook()
+            return [[1.0 if i == 0 else 0.0 for i in range(EMBEDDING_DIMENSION)] for _ in texts]
+
+        def embed_query(self, query: str):
+            return self.embed_texts([query])[0]
+
+    settings = get_settings()
+    engine = create_database_engine(settings)
+    factory = sessionmaker(bind=engine, class_=Session, autoflush=False, expire_on_commit=False)
+    created_ids: list[uuid.UUID] = []
+
+    try:
+        # 1. Two independent connections + separate DocumentLockManagers (simulating 2 workers)
+        token_1 = uuid.uuid4().hex
+        with factory() as setup_s:
+            doc1 = Document(
+                original_filename="pg_concurrent_idx.pdf",
+                stored_filename=f"{token_1}.pdf",
+                storage_path=f"data/uploads/{token_1}.pdf",
+                file_size_bytes=512,
+                sha256_hash=token_1.ljust(64, "1")[:64],
+                status=DocumentStatus.COMPLETED,
+                page_count=1,
+            )
+            doc1.pages.append(
+                DocumentPage(
+                    page_number=1,
+                    extracted_text="PostgreSQL FOR UPDATE concurrent indexing test text.",
+                    char_count=52,
+                )
+            )
+            setup_s.add(doc1)
+            setup_s.commit()
+            doc1_id = doc1.id
+            created_ids.append(doc1_id)
+
+        embed_barrier = threading.Barrier(2)
+
+        def run_worker(_idx: int):
+            # Separate lock manager per worker -> tests real PG FOR UPDATE serialization
+            svc = DocumentIndexingService(
+                chunker=TokenAwareChunker(_SimpleTokenizer(), target_tokens=20, max_tokens=30, overlap_tokens=4),
+                embedding_provider=_FixedEmbedder(hook=lambda: embed_barrier.wait(timeout=5.0)),
+                lock_manager=DocumentLockManager(),
+            )
+            with factory() as s:
+                return svc.index_document(s, doc1_id, force_reindex=False)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1, r2 = list(pool.map(run_worker, range(2)))
+
+        assert r1.chunk_count >= 1 and r2.chunk_count == r1.chunk_count
+        assert r1.reindexed is False and r2.reindexed is False
+
+        # 2. Delete during Phase 2 embedding across separate PG connections -> clean DocumentNotFoundError
+        token_2 = uuid.uuid4().hex
+        with factory() as setup_s:
+            doc2 = Document(
+                original_filename="pg_concurrent_del.pdf",
+                stored_filename=f"{token_2}.pdf",
+                storage_path=f"data/uploads/{token_2}.pdf",
+                file_size_bytes=512,
+                sha256_hash=token_2.ljust(64, "2")[:64],
+                status=DocumentStatus.COMPLETED,
+                page_count=1,
+            )
+            doc2.pages.append(
+                DocumentPage(
+                    page_number=1,
+                    extracted_text="PostgreSQL delete-during-embedding test text.",
+                    char_count=45,
+                )
+            )
+            setup_s.add(doc2)
+            setup_s.commit()
+            doc2_id = doc2.id
+            created_ids.append(doc2_id)
+
+        in_embed = threading.Event()
+        deleted_evt = threading.Event()
+
+        def del_hook() -> None:
+            in_embed.set()
+            assert deleted_evt.wait(timeout=5.0)
+
+        idx_svc = DocumentIndexingService(
+            chunker=TokenAwareChunker(_SimpleTokenizer(), target_tokens=20, max_tokens=30, overlap_tokens=4),
+            embedding_provider=_FixedEmbedder(hook=del_hook),
+            lock_manager=DocumentLockManager(),
+        )
+        mgmt_svc = DocumentManagementService(
+            storage=PDFStorageService(upload_dir=tmp_path, max_upload_size_bytes=1024 * 1024)
+        )
+
+        caught: list[Exception] = []
+
+        def run_idx() -> None:
+            with factory() as s:
+                try:
+                    idx_svc.index_document(s, doc2_id)
+                except Exception as exc:
+                    caught.append(exc)
+
+        t = threading.Thread(target=run_idx)
+        t.start()
+        assert in_embed.wait(timeout=5.0)
+        with factory() as del_s:
+            mgmt_svc.delete_document(del_s, doc2_id)
+        deleted_evt.set()
+        t.join(timeout=5.0)
+
+        assert len(caught) == 1 and isinstance(caught[0], DocumentNotFoundError)
+        with factory() as verify_s:
+            assert verify_s.get(Document, doc2_id) is None
+            assert (
+                verify_s.scalars(
+                    select(DocumentChunk).where(DocumentChunk.document_id == doc2_id)
+                ).all()
+                == []
+            )
+    finally:
+        with factory() as cleanup_s:
+            for cid in created_ids:
+                existing = cleanup_s.get(Document, cid)
+                if existing is not None:
+                    cleanup_s.delete(existing)
+            cleanup_s.commit()
+        engine.dispose()

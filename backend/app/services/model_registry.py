@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from app.llm.base import LLMProvider
     from app.rag.bm25_retriever import BM25Retriever
     from app.rag.reranker import CrossEncoderReranker
+    from app.services.concurrency import DocumentLockManager
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ _llm_providers: dict[
     tuple[str, str, float, int, float, str | None],
     LLMProvider,
 ] = {}
+_document_lock_manager: DocumentLockManager | None = None
 
 
 def get_shared_tokenizer(settings: Settings | None = None) -> HuggingFaceTokenizer:
@@ -202,6 +204,22 @@ def get_shared_llm_provider(settings: Settings | None = None) -> LLMProvider:
         return cached
 
 
+def get_shared_document_lock_manager() -> DocumentLockManager:
+    """Return the process-shared per-document lock manager for indexing."""
+    global _document_lock_manager
+
+    cached = _document_lock_manager
+    if cached is not None:
+        return cached
+
+    with _registry_lock:
+        if _document_lock_manager is None:
+            from app.services.concurrency import DocumentLockManager
+
+            _document_lock_manager = DocumentLockManager()
+        return _document_lock_manager
+
+
 def _close_providers_safely(providers: list[LLMProvider]) -> None:
     """Close each provider independently, logging only safe class names on failure."""
     for provider in providers:
@@ -227,12 +245,15 @@ def close_shared_llm_providers() -> None:
 
 
 def clear_model_registry() -> None:
-    """Clear all cached tokenizer, embedding, BM25, reranker, and LLM instances."""
+    """Clear all cached tokenizer, embedding, BM25, reranker, lock manager, and LLM instances."""
+    global _document_lock_manager
+
     with _registry_lock:
         _tokenizers.clear()
         _embedding_providers.clear()
         _bm25_retrievers.clear()
         _rerankers.clear()
+        _document_lock_manager = None
         providers = list(_llm_providers.values())
         _llm_providers.clear()
 

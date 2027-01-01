@@ -10,11 +10,20 @@ from app.services.answer_generation import (
     validate_and_hydrate_citations,
     validate_inline_citations,
 )
+from app.services.concurrency import DocumentLockManager
 from app.services.document_indexing import (
     DocumentIndexingResult,
     DocumentIndexingService,
 )
 from app.services.document_ingestion import DocumentIngestionService
+from app.services.document_management import (
+    DEFAULT_LIST_LIMIT,
+    MAX_LIST_LIMIT,
+    DocumentDeleteResult,
+    DocumentListResult,
+    DocumentManagementService,
+    DocumentSummary,
+)
 from app.services.exceptions import (
     DocumentIndexingError,
     DocumentIngestionError,
@@ -42,6 +51,7 @@ from app.services.model_registry import (
     clear_model_registry,
     close_shared_llm_providers,
     get_shared_bm25_retriever,
+    get_shared_document_lock_manager,
     get_shared_embedding_provider,
     get_shared_llm_provider,
     get_shared_reranker,
@@ -62,15 +72,21 @@ __all__ = [
     "AnswerGenerationResult",
     "AnswerGenerationService",
     "CitationValidationResult",
+    "DEFAULT_LIST_LIMIT",
+    "DocumentDeleteResult",
     "DocumentIndexingError",
     "DocumentIndexingResult",
     "DocumentIndexingService",
     "DocumentIngestionError",
     "DocumentIngestionService",
     "DocumentLimitExceededError",
+    "DocumentListResult",
+    "DocumentLockManager",
+    "DocumentManagementService",
     "DocumentNotFoundError",
     "DocumentNotReadyError",
     "DocumentPersistenceError",
+    "DocumentSummary",
     "DuplicateDocumentError",
     "ExtractedPage",
     "FileTooLargeError",
@@ -80,6 +96,7 @@ __all__ = [
     "InvalidDocumentError",
     "InvalidQueryError",
     "MAX_CANDIDATE_K",
+    "MAX_LIST_LIMIT",
     "MAX_QUERY_LENGTH",
     "NoExtractableTextError",
     "PDFExtractionError",
@@ -94,6 +111,7 @@ __all__ = [
     "clear_model_registry",
     "close_shared_llm_providers",
     "get_shared_bm25_retriever",
+    "get_shared_document_lock_manager",
     "get_shared_embedding_provider",
     "get_shared_llm_provider",
     "get_shared_reranker",
